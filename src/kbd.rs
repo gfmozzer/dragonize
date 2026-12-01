@@ -662,6 +662,10 @@ fn write(d: &Device, c: u8, addr: u8, len: u8, data: &[u8]) -> std::io::Result<(
 
 /// The 6-byte password the keyboard answers to 05 81.
 pub fn psd(d: &Device) -> Option<[u8; 6]> {
+    // the CDevG5KB keyboards carry the same password behind another transport (issue #2)
+    if d.found.g5().is_some() {
+        return crate::g5::psd(d);
+    }
     let n = feature_size(&d.found, 5).unwrap_or(0);
     // the driver sends nine bytes (`05 81` and seven zeros) and reads eight back whatever the
     // descriptor declares (GetPassword 0x486a90), so try that framing too and not only the
@@ -948,6 +952,11 @@ pub fn read_config(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
     if d.found.dongle().is_some() {
         return Err(std::io::Error::other(crate::device::DONGLE_NOT_DECODED));
     }
+    // a CDevG5KB keyboard answers neither the command report nor the window this reads: its
+    // settings are the blocks of g5.rs, whose layout is not decoded (issue #2)
+    if d.found.g5().is_some() {
+        return Err(std::io::Error::other(crate::device::BLOCKS_NOT_DECODED));
+    }
     if let Some(v) = &kb.via {
         return via_read(d, kb, v);
     }
@@ -981,6 +990,12 @@ pub fn read_config(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
 
 /// Writes what changed (matrix, colour table, general block, in the drivers' order).
 pub fn write_config(d: &Device, kb: &Kbd, new: &KbConfig, current: &KbConfig, palettes: &[[u32; COLORS]]) -> std::io::Result<()> {
+    if d.found.dongle().is_some() {
+        return Err(std::io::Error::other(crate::device::DONGLE_NOT_DECODED));
+    }
+    if d.found.g5().is_some() {
+        return Err(std::io::Error::other(crate::device::BLOCKS_NOT_DECODED));
+    }
     if let Some(v) = &kb.via {
         return via_write(d, kb, v, new, current, palettes);
     }

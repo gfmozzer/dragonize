@@ -12,6 +12,7 @@ mod ui;
 mod bd;
 mod dc;
 mod dg;
+mod g5;
 mod pxi;
 mod mo;
 mod xy;
@@ -238,6 +239,7 @@ fn main() {
         .arg(clap::Arg::new("device-roundtrip").long("device-roundtrip").action(clap::ArgAction::SetTrue).help("Check that reading the mouse into the app and encoding it back changes no byte (no write)"))
         .arg(clap::Arg::new("device-apply").long("device-apply").action(clap::ArgAction::SetTrue).help("Run the Apply button's device path (write, reconnect, reopen) with the saved profiles and exit"))
         .arg(clap::Arg::new("dongle-dump").long("dongle-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a device on its 2.4 GHz dongle answers with (their layout is not decoded yet)"))
+        .arg(clap::Arg::new("kbd-dump").long("kbd-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a CDevG5KB keyboard answers with on the cable (their layout is not decoded yet)"))
         .arg(clap::Arg::new("diagnose").long("diagnose").action(clap::ArgAction::SetTrue).help("Report why the mouse can or cannot be used on this machine"))
         .arg(clap::Arg::new("install-udev-rule").long("install-udev-rule").action(clap::ArgAction::SetTrue).help("Grant the logged-in user access to the mouse (asks for the admin password once)"))
         .arg(clap::Arg::new("no-device").long("no-device").action(clap::ArgAction::SetTrue).help("Do not talk to the mouse (edit saved profiles only)"))
@@ -276,6 +278,13 @@ fn main() {
         models::set_current(d.found.model);
         Ok(d)
     };
+    // the dump flags are about one device of a kind: with several plugged and no --usb given,
+    // open the one the dump is for and not whichever came first (issue #2)
+    let open_kind = |want: fn(&device::Found) -> bool| -> std::io::Result<device::Device> {
+        let d = device::Device::open_where(args.get_one::<String>("usb").map(|s| s.as_str()), want)?;
+        models::set_current(d.found.model);
+        Ok(d)
+    };
 
     if args.get_flag("daemon") {
         daemon::run();
@@ -306,8 +315,24 @@ fn main() {
         }
         return;
     }
+    if args.get_flag("kbd-dump") {
+        match open_kind(|f| f.g5().is_some()) {
+            Ok(d) => match d.found.g5() {
+                Some(_) => print!("{}", g5::dump(&d)),
+                None => {
+                    eprintln!("{} does not speak the CDevG5KB protocol (--device-dump prints its settings)", d.found.model.name);
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.get_flag("dongle-dump") {
-        match open_cli() {
+        match open_kind(|f| f.dongle().is_some()) {
             Ok(d) => match d.found.dongle() {
                 Some(kind) => print!("{}", dg::dump(&d, kind)),
                 None => {

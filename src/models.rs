@@ -407,7 +407,6 @@ mod tests {
         assert!(!needs_psd(0x25a7, 0xfa68));
     }
 
-    #[test]
     /// A keyboard on its dongle is a usb id of its own that the wired entries do not carry,
     /// and almost all of them share it, so the password is what names the product (issue #6).
     #[test]
@@ -429,6 +428,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn shared_ids_keep_every_candidate() {
         // one password, two keyboards of 258a:010c (issue #2): neither may win by position
         let both = identify_kbds(0x258a, 0x010c, [0x03, 0x00, 0x00, 0x00, 0x01, 0x20]);

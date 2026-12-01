@@ -1,0 +1,202 @@
+//! The wired protocol of the `Fw=24` keyboards (OemDrv.exe `CDevG5KB`, decompile of the
+//! K686AK-RGB-PRO build de7646c7; tools/re/fleet/NOTES.md "CDevG5KB").
+//!
+//! Not every Sinowealth keyboard on the cable speaks the protocol of `kbd.rs`. That one is
+//! `CDev916KB`, whose `FindHIDDevice` (FUN_00486600) keeps the interface declaring the
+//! **0x408-byte** feature report 6. `CDevG5KB::FindHIDDevice` (FUN_0048a1d0) keeps another
+//! one: usage page **0xff00** usage **1** with a feature report of **0x208 bytes**, and the
+//! keyboard's `KB.ini [OPT] Fw` says which of the two the product is (24 = this one). On the
+//! same firmware the 2.4 GHz dongle is `dg.rs`, a third transport over the same blocks.
+//!
+//! Everything goes through one 0x208-byte feature report (`AccessData` FUN_0048a580):
+//!
+//! ```text
+//!   0      report id: 6 when Fw is 24, 9 otherwise
+//!   1      command, a read being the write plus 0x80
+//!   2      the command's argument (the layer, for instance)
+//!   3      0
+//!   4      number of packets, ceil(len / 512)
+//!   5      index of this packet, 0 based
+//!   6..8   bytes of payload in this packet, at most 512, little endian
+//!   8..520 payload
+//! ```
+//!
+//! A write is one `HidD_SetFeature` per packet; a read is the same packet followed by a
+//! `HidD_GetFeature` of the same 0x208 bytes, the payload again at byte 8. The commands are
+//! the virtuals of the class: 3 Matrix (the argument is the layer), 4 Led, 5 Macro, 6 Game,
+//! 0x0a LedRgbTab, 0x0b ScreenParam, and 0x82 with argument 1 is `GetPassword` (FUN_0048b5a0),
+//! the same six bytes the registry names the product by.
+//!
+//! Writing is not here. What a block holds is **not** decoded: `CDevG5KB::ApplySetting`
+//! (FUN_0048cb20, filling the 0x80-byte Led block in FUN_0048c760) serialises the app's own
+//! model, which is not the ProAddr / KeyAddr window `kbd.rs` writes on the cable. `dump` reads
+//! the blocks as they are, so they can be decoded against a keyboard whose settings are known,
+//! and until then one of these keyboards is named but not configured.
+use crate::device::{Device, Found};
+
+/// Bytes of one feature report, the report id included.
+pub const PACKET: usize = 0x208;
+/// Payload of one packet.
+pub const CHUNK: usize = 0x200;
+const HEAD: usize = 8;
+
+/// The blocks of the class, by the command that writes one. A read is the write plus 0x80.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cmd {
+    /// key matrix of one layer, the argument being the layer
+    Matrix = 3,
+    /// the 0x80-byte configuration block, which is the lighting among the rest
+    Led = 4,
+    Macro = 5,
+    /// the "game" block, the argument being its index
+    Game = 6,
+    /// the colour table
+    RgbTab = 0x0a,
+    ScreenParam = 0x0b,
+}
+
+/// Report id of this interface's command report, which is also whether it is one: the id the
+/// driver computes from `Fw` (6 or 9) carrying a 0x208-byte feature report, on usage page
+/// 0xff00 usage 1 (FUN_0048a1d0).
+pub fn report(d: &crate::hid::Desc) -> Option<u8> {
+    if !d.decl(0xff00, 1) {
+        return None;
+    }
+    [6u8, 9].into_iter().find(|&id| d.len_of(id, crate::hid::Kind::Feat) == Some(PACKET))
+}
+
+/// The report id of a plugged keyboard's interface, when it is one of these.
+pub fn of(f: &Found) -> Option<u8> {
+    let rd = std::fs::read(f.hidraw_sys().join("device/report_descriptor")).ok()?;
+    report(&crate::hid::Desc::of(&rd))
+}
+
+fn packet(id: u8, cmd: u8, arg: u8, packets: u8, index: u8, data: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; PACKET];
+    p[0] = id;
+    p[1] = cmd;
+    p[2] = arg;
+    p[4] = packets;
+    p[5] = index;
+    p[6] = data.len() as u8;
+    p[7] = (data.len() >> 8) as u8;
+    p[HEAD..HEAD + data.len()].copy_from_slice(data);
+    p
+}
+
+/// Reads `n` bytes of a block: one packet out per 512 bytes, each followed by the answer to the
+/// same feature report (AccessData with the direction the driver calls 2).
+pub fn read(d: &Device, id: u8, cmd: u8, arg: u8, n: usize) -> std::io::Result<Vec<u8>> {
+    let packets = n.div_ceil(CHUNK).max(1) as u8;
+    let mut out = Vec::with_capacity(n);
+    for index in 0..packets {
+        let len = (n - out.len()).min(CHUNK);
+        d.set_feature(&packet(id, cmd, arg, packets, index, &vec![0u8; len]), PACKET)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let r = d.get_feature(id, PACKET)?;
+        out.extend_from_slice(&r[HEAD..HEAD + len]);
+    }
+    Ok(out)
+}
+
+pub fn read_block(d: &Device, id: u8, c: Cmd, arg: u8, n: usize) -> std::io::Result<Vec<u8>> {
+    read(d, id, c as u8 | 0x80, arg, n)
+}
+
+/// The six-byte password of the keyboard (`GetPassword` FUN_0048b5a0: command 0x82, argument 1),
+/// which is the one the registry names the product by, as `kbd::psd` reads it on the other
+/// protocol and `dg::psd` on the dongle.
+pub fn psd(d: &Device) -> Option<[u8; 6]> {
+    let id = of(&d.found)?;
+    let r = read(d, id, 0x82, 1, 6).ok()?;
+    let mut p = [0u8; 6];
+    p.copy_from_slice(&r);
+    (p != [0; 6]).then_some(p)
+}
+
+/// Every block the keyboard will part with, as it sends them. The layout inside is not decoded,
+/// so this is what `--kbd-dump` prints for a keyboard whose settings are known.
+pub fn dump(d: &Device) -> String {
+    use std::fmt::Write;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    let mut o = String::new();
+    let Some(id) = of(&d.found) else {
+        return "this keyboard does not speak the CDevG5KB protocol\n".into();
+    };
+    let _ = writeln!(o, "CDevG5KB: report id {id}");
+    match psd(d) {
+        Some(p) => {
+            let _ = writeln!(o, "password: {}", hex(&p));
+        }
+        None => {
+            let _ = writeln!(o, "password: no answer");
+        }
+    }
+    for (c, arg, n) in [
+        (Cmd::Led, 0, 0x80),
+        (Cmd::RgbTab, 0, 0x40),
+        (Cmd::ScreenParam, 0, 0x20),
+        (Cmd::Game, 0, 0x40),
+        (Cmd::Macro, 0, 0x100),
+        (Cmd::Matrix, 0, 0x200),
+        (Cmd::Matrix, 1, 0x200),
+    ] {
+        let _ = match read_block(d, id, c, arg, n) {
+            Ok(b) => writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b)),
+            Err(e) => writeln!(o, "{c:?}[{arg}]: {e}"),
+        };
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The interface CDevG5KB::FindHIDDevice keeps: usage page 0xff00 usage 1 with a 0x208-byte
+    /// feature report, which the 0x408-byte one of CDev916KB (`kbd.rs`) is not.
+    #[test]
+    fn the_g5_interface_is_recognised() {
+        // report 5 of 6 bytes (the command report both families declare) and report 6 of 0x208
+        let g5 = crate::hid::Desc::of(&[
+            0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, //
+            0x85, 0x05, 0x75, 0x08, 0x95, 0x05, 0x09, 0x01, 0xb1, 0x02, //
+            0x85, 0x06, 0x75, 0x08, 0x96, 0x07, 0x02, 0x09, 0x01, 0xb1, 0x02, // feature 6, 0x207
+            0xc0,
+        ]);
+        assert_eq!(report(&g5), Some(6));
+        let k916 = crate::hid::Desc::of(&[
+            0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, //
+            0x85, 0x06, 0x75, 0x08, 0x96, 0x07, 0x04, 0x09, 0x01, 0xb1, 0x02, // feature 6, 0x407
+            0xc0,
+        ]);
+        assert_eq!(report(&k916), None);
+        // the dongle's interface is another page and another protocol (dg.rs)
+        let dongle = crate::hid::Desc::of(&[
+            0x06, 0x02, 0xff, 0x09, 0x02, 0xa1, 0x01, //
+            0x85, 0x13, 0x75, 0x08, 0x95, 0x13, 0x09, 0x01, 0x81, 0x02, 0xc0,
+        ]);
+        assert_eq!(report(&dongle), None);
+    }
+
+    /// The packet the driver sends to read the configuration block: the command with bit 7 set,
+    /// one packet, index 0, and the length of the payload little endian at byte 6.
+    #[test]
+    fn a_read_packet_carries_its_length() {
+        let p = packet(6, Cmd::Led as u8 | 0x80, 0, 1, 0, &[0u8; 0x80]);
+        assert_eq!(p[..8], [6, 0x84, 0, 0, 1, 0, 0x80, 0]);
+        assert_eq!(p.len(), PACKET);
+        // the password is command 0x82 with argument 1 (FUN_0048b5a0)
+        let q = packet(6, 0x82, 1, 1, 0, &[0u8; 6]);
+        assert_eq!(q[..8], [6, 0x82, 1, 0, 1, 0, 6, 0]);
+    }
+
+    /// A block longer than one payload goes in several packets, numbered as the driver does.
+    #[test]
+    fn a_long_block_is_split_in_packets() {
+        assert_eq!(0x200usize.div_ceil(CHUNK), 1);
+        assert_eq!(0x201usize.div_ceil(CHUNK), 2);
+        let p = packet(9, Cmd::Matrix as u8, 1, 2, 1, &[0u8; CHUNK]);
+        assert_eq!(p[..8], [9, 3, 1, 0, 2, 1, 0, 2]);
+    }
+}

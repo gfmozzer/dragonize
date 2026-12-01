@@ -1255,7 +1255,8 @@ impl State {
             p.dedup();
             p.len()
         };
-        if ports > 1 {
+        let mut switch = ports > 1;
+        if switch {
             let st = TextStyle::new(11.0, Weight::Regular, rgb(0xb4b4b4));
             let label = format!("⇄  {}", s.s("General", 100));
             let w = p.width(&label, &st) as i32;
@@ -1264,8 +1265,11 @@ impl State {
             p.fill(chip, rgb(if hot { 0x8c0000 } else { 0x1c1c1c }));
             p.cv.frame(chip, 1, rgb(if hot { 0xc80000 } else { 0x555555 }));
             p.text_in(chip, &label, &st);
+            // the label is a button of its own: it hangs below the product name, so a click on
+            // its lower edge fell outside the name and did nothing (issue #2)
+            switch = self.clicked(0, chip);
         }
-        if self.top() == 0 && self.clicked(0, name_r) {
+        if self.top() == 0 && (switch || self.clicked(0, name_r)) {
             let found = crate::device::scan();
             if found.len() > 1 {
                 self.open_selector(found);
@@ -2302,6 +2306,7 @@ impl State {
                     *top = 0;
                 }
                 let at = view.iter().position(|i| i == sel).unwrap_or(0);
+                let mut keyed = false;
                 for k in &keys {
                     if !k.pressed {
                         continue;
@@ -2323,13 +2328,18 @@ impl State {
                     };
                     if let Some(i) = moved {
                         *sel = i;
+                        keyed = true;
                     }
                 }
+                // the window follows the selection only when a key moved it: doing so every
+                // frame undid the wheel and the scrollbar as soon as they moved it (issue #2)
                 let at = view.iter().position(|i| i == sel).unwrap_or(0);
-                if at < *top {
-                    *top = at;
-                } else if at >= *top + DEV_VIS {
-                    *top = at + 1 - DEV_VIS;
+                if keyed {
+                    if at < *top {
+                        *top = at;
+                    } else if at >= *top + DEV_VIS {
+                        *top = at + 1 - DEV_VIS;
+                    }
                 }
                 *top = (*top).min(max_top);
                 let thumb_h = (track.h as usize * DEV_VIS / view.len().max(1)).max(16) as i32;
@@ -3434,6 +3444,31 @@ mod tests {
         assert!(h.st.layers.is_empty());
         assert_eq!(crate::models::current().key, "k686-rgb-pro");
         assert_eq!(h.st.target.as_deref(), Some("3-2"));
+    }
+
+    /// The wheel reaches the rest of the list: the window used to be pulled back onto the
+    /// selected row every frame, so it scrolled and snapped straight back (issue #2).
+    #[test]
+    fn the_wheel_scrolls_the_whole_device_list() {
+        let mut h = H::new("wheel");
+        let strs = Strings::load(Lang::En);
+        h.st.scene("select_many", &strs);
+        let n = crate::models::MODELS.iter().filter(|m| m.vid == 0x258a && m.pid == 0x010c).count();
+        let top = |h: &H| match h.st.layers.last() {
+            Some(Layer::Dialog(Dialog::SelectDevice { top, .. })) => *top,
+            _ => panic!("no selector"),
+        };
+        assert_eq!(top(&h), 0);
+        // over the list, three rows down and they stay down
+        h.wheel(DLG.x + 100, 260, -3, false);
+        assert_eq!(top(&h), 3);
+        h.frame(h.at(DLG.x + 100, 260));
+        assert_eq!(top(&h), 3, "the window followed the selection again");
+        // and it stops at the last page instead of running past it
+        h.wheel(DLG.x + 100, 260, -(n as i32), false);
+        assert_eq!(top(&h), n - DEV_VIS);
+        h.wheel(DLG.x + 100, 260, n as i32, false);
+        assert_eq!(top(&h), 0);
     }
 
     #[test]

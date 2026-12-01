@@ -185,6 +185,43 @@ M901P-KS (5710f22a) joined BUILDS 2026-11-06 (8 functions hash-identical to 6707
   either length. SendCommand FUN_00486970 = HidD_SetFeature(h, buf, size + 1), GetCommand FUN_00486a00
   = HidD_GetFeature(h, buf, size + 1) then memcpy from buf + 1.
 
+### CDevG5KB: the other wired protocol (`src/g5.rs`)
+
+Not every keyboard of these ids is a CDev916KB. `KB.ini [OPT] Fw` picks the class, and **Fw=24**
+(the K686AK-RGB-PRO among them) is `CDevG5KB`, whose `FindHIDDevice` (FUN_0048a1d0) keeps the
+interface with usage page 0xff00 usage 1 and a **0x208-byte** feature report (Fw=26 is the
+0x8805 dongle, usage page 0xff02 usage 2, same 0x208). The report id is the one the driver
+computes as `((Fw != 0x18) - 1 & 0xfd) + 9`, so **6** on the Fw=24 builds and 9 on the others.
+That is why issue #2's keyboard answered no password on the cable: the command report 5 is
+there and answers nothing, and the data report 6 is 0x208 bytes, not 0x408.
+
+`AccessData` (FUN_0048a580, `AccessData(buf@ecx, self, hDev, dir, cmd, arg, len, delay)`) is the
+whole transport, one 0x208-byte feature report per 512 bytes:
+
+```
+  0      report id (6 or 9)
+  1      command, a read being the write plus 0x80
+  2      argument (the layer, the game index)
+  3      0
+  4      number of packets = ceil(len / 512)
+  5      index of this packet
+  6..8   payload bytes of this packet, little endian
+  8..520 payload
+```
+
+dir 1 writes (SetFeature per packet), dir 2 reads (SetFeature then GetFeature of the same
+report, payload again at byte 8); the delay the callers pass is 20 ms. Commands, from the
+vtable at 0x60eb7c: 3 Matrix (arg = layer, GetMatrix 0x83), 4 Led (0x84), 5 Macro (0x85),
+6 Game (arg = index, 0x86), 0x0a LedRgbTab (0x8a), 0x0b ScreenParam. **0x82 with argument 1 is
+GetPassword** (FUN_0048b5a0), the same six bytes the wired CDev916KB and the dongle answer, so
+the same registry entry names the product.
+
+What the blocks hold is not decoded: `CDevG5KB::ApplySetting` (vtable slot 13, FUN_0048cb20,
+filling the 0x80-byte Led block in FUN_0048c760) serialises the app's own model, not the
+ProAddr / KeyAddr window of CDev916KB. `dragonize --kbd-dump` prints them as they are. The
+dongle of the same firmware carries the same blocks over the packets of `dg.rs`, so decoding
+them once answers both.
+
 ### The 2.4 GHz dongle (CDev3632 / CDevCombo, `src/dg.rs`)
 
 2.4 GHz and Bluetooth are **another protocol**, not another id of the wired one. `KB.ini [OPT]`

@@ -81,6 +81,13 @@ Nothing tells apart the duilib / xyui / MosArt / libdc / CDrvBY24G mice or the
 HidServ / Jieli keyboards, so those always list every candidate. The selection
 window takes typing to narrow a list that long (41 keyboards answer to
 258a:010c) and remembers the pick.
+Two keyboard firmwares share that password and that registry entry but not the
+cable protocol: `CDev916KB` keeps the interface with the 0x408-byte feature
+report 6 (`src/kbd.rs`) and `CDevG5KB`, the `KB.ini Fw=24` builds, the one with
+the 0x208-byte report of `src/g5.rs`, where everything is a block read or
+written by one command. The descriptor says which, so the keyboard is found and
+named either way; the layout inside a CDevG5KB block is not decoded, so such a
+keyboard is named but not configured and `--kbd-dump` prints its blocks.
 A keyboard on its 2.4 GHz dongle is a usb id of its own (`src/models_wl.rs`,
 read out of each package by `tools/re/fleet/gen_wl_ids.py`) and another
 protocol: 20-byte interrupt reports with a checksum, `src/dg.rs`. The dongle

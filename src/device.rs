@@ -415,11 +415,19 @@ fn device_id(f: &Found) -> String {
     }
     let Ok(d) = Device::open(f) else { return "cannot be opened".into() };
     if password {
-        return match crate::kbd::psd(&d) {
+        // on the dongle and on the CDevG5KB cable the password is another transport, so asking
+        // for it the way kbd.rs does answers nothing (issue #2)
+        let pw = match (f.dongle(), f.g5()) {
+            (Some(k), _) => crate::dg::psd(&d, k, false),
+            (None, Some(_)) => crate::g5::psd(&d),
+            _ => crate::kbd::psd(&d),
+        };
+        return match pw {
             Some(p) => format!("password {}", p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")),
             None => "no password answer".into(),
         };
     }
+
     match crate::compx::psd_via(&d, f.model.proto == models::Proto::CompxFeature) {
         Some((cid, mid)) => format!("CID {cid:02x}, MID {mid:02x}"),
         None => "no CID / MID answer".into(),
@@ -443,7 +451,15 @@ pub fn diagnose() -> String {
         }
         seen.push(&f.hidraw);
         let rw = OpenOptions::new().read(true).write(true).open(&f.hidraw).map(|_| "read/write OK".to_string()).unwrap_or_else(|e| e.to_string());
-        let _ = writeln!(o, "{}: {} ({:04x}:{:04x} rev {:04x}, usb {}): {}", f.hidraw.display(), f.model.name, f.model.vid, f.model.pid, f.bcd, f.usb_name(), rw);
+        // the ids of this interface, which on a dongle are not the ones of the registry entry
+        // the product is named by (issue #2)
+        let (vid, pid) = node_id(&f.hidraw_sys()).unwrap_or((f.model.vid, f.model.pid));
+        let how = match (f.dongle(), f.g5()) {
+            (Some(k), _) => format!(", 2.4 GHz dongle {:#04x}", k as u8),
+            (None, Some(_)) => ", CDevG5KB".to_string(),
+            _ => String::new(),
+        };
+        let _ = writeln!(o, "{}: {} ({vid:04x}:{pid:04x} rev {:04x}, usb {}{how}): {}", f.hidraw.display(), f.model.name, f.bcd, f.usb_name(), rw);
         let same: Vec<&str> = found.iter().filter(|g| g.hidraw == f.hidraw).map(|g| g.model.name).collect();
         if same.len() > 1 {
             let _ = writeln!(o, "  {} candidates share this id: {}", same.len(), same.join(", "));
@@ -501,6 +517,20 @@ pub fn interfaces() -> Vec<(PathBuf, u16, u16, bool, String)> {
     out
 }
 
+/// The vendor and product id of a hidraw node, as the kernel reports them. On a dongle they are
+/// not the ids of the registry entry the product is named by (`models_wl.rs`).
+pub fn node_id(sys: &std::path::Path) -> Option<(u16, u16)> {
+    let uevent = std::fs::read_to_string(sys.join("device/uevent")).ok()?;
+    let id = uevent.lines().find_map(|l| l.strip_prefix("HID_ID="))?;
+    let mut it = id.split(':').skip(1).map(|h| u16::from_str_radix(h, 16).unwrap_or(0));
+    Some((it.next()?, it.next()?))
+}
+
+/// The settings of a CDevG5KB keyboard are in blocks whose layout is not decoded, on the cable
+/// as on the dongle (g5.rs, dg.rs).
+pub const BLOCKS_NOT_DECODED: &str =
+    "the settings of this keyboard are in a layout that is not decoded yet (--kbd-dump prints the blocks as they are)";
+
 /// What a device on its dongle cannot do yet: the dongle keeps the settings in the layout of
 /// `CDevG5KB`, not the one `kbd.rs` reads on the cable, and that layout is not decoded.
 pub const DONGLE_NOT_DECODED: &str =
@@ -525,6 +555,12 @@ impl Found {
     /// sysfs node of the hidraw interface (/sys/class/hidraw/hidrawN)
     pub fn hidraw_sys(&self) -> PathBuf {
         PathBuf::from("/sys/class/hidraw").join(self.hidraw.file_name().unwrap_or_default())
+    }
+
+    /// The keyboard is one of the CDevG5KB ones, whose cable protocol is `g5.rs` and not the
+    /// one of `kbd.rs` (the report id of its command report).
+    pub fn g5(&self) -> Option<u8> {
+        crate::g5::of(self)
     }
 
     /// The device is on its 2.4 GHz dongle, which speaks the protocol of `dg.rs` and not the
@@ -620,8 +656,12 @@ pub fn scan() -> Vec<Found> {
             Some(models::Proto::SinoKbd) if models::identify(vid as u16, pid as u16, 0).and_then(|m| m.kb).is_some_and(|k| k.hs.is_some() || k.du) => {
                 d.decl(0xff1c, 0x92)
             }
+            // two families share the password and the registry entry but not the transport:
+            // CDev916KB keeps the interface with the 0x408-byte feature report 6 (kbd.rs) and
+            // CDevG5KB the one with the 0x208-byte report of g5.rs (issue #2)
             Some(models::Proto::SinoKbd) => {
-                d.has_kind(5, crate::hid::Kind::Feat) && d.len_of(6, crate::hid::Kind::Feat) == Some(crate::kbd::DATA_LEN)
+                (d.has_kind(5, crate::hid::Kind::Feat) && d.len_of(6, crate::hid::Kind::Feat) == Some(crate::kbd::DATA_LEN))
+                    || crate::g5::report(&d).is_some()
             }
             // duilib mice: the HidServ interface (usage page 0xff1c, usage 0x92)
             Some(models::Proto::Duilib) => d.decl(0xff1c, 0x92),
@@ -775,10 +815,17 @@ impl Device {
 
     /// The single plugged mouse, or the one on `usb` (port name) when given.
     pub fn open_first(usb: Option<&str>) -> std::io::Result<Device> {
+        Self::open_where(usb, |_| true)
+    }
+
+    /// The plugged device on that USB port, or, with none named, the first one `want` accepts
+    /// and otherwise the first one at all. `--dongle-dump` asked for the mouse on the cable
+    /// while the keyboard it was meant for was on its dongle (issue #2).
+    pub fn open_where(usb: Option<&str>, want: impl Fn(&Found) -> bool) -> std::io::Result<Device> {
         let all = scan();
         let f = match usb {
             Some(u) => all.iter().find(|f| f.usb_name() == u),
-            None => all.first(),
+            None => all.iter().find(|f| want(f)).or_else(|| all.first()),
         };
         Self::open(f.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "mouse not connected"))?)
     }

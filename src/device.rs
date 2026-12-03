@@ -1149,6 +1149,26 @@ pub struct DeviceConfig {
     pub macros: Vec<[u8; MACRO_SLOT]>,
 }
 
+/// The two things a mouse changes behind the window's back, read on their own: the profile its
+/// switch button selects and the DPI stage its DPI button steps through. Everything else in the
+/// mouse only changes when this app writes it.
+///
+/// Reading the whole configuration once a second would be rude to the mouse and would fight
+/// whatever is being edited, so this is the two bytes and nothing more.
+pub fn read_live(d: &Device) -> std::io::Result<(u8, u8)> {
+    if !matches!(d.found.model.proto, models::Proto::Holtek | models::Proto::HoltekBulk) {
+        return Err(std::io::Error::other("this protocol is not read live yet"));
+    }
+    d.session(true)?;
+    let r = (|| {
+        let active = d.read(ACTIVE_PROFILE, 1)?[0].min(4);
+        let stage = d.read(PROFILE_BASE[active as usize] + 2, 1)?[0];
+        Ok((active, stage))
+    })();
+    let _ = d.session(false);
+    r
+}
+
 pub fn read_config(d: &Device) -> std::io::Result<DeviceConfig> {
     if d.found.dongle().is_some() {
         return Err(std::io::Error::other(DONGLE_NOT_DECODED));

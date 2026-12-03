@@ -231,7 +231,7 @@ fn main() {
         .version(APP_VERSION)
         .about("Dragonize: unofficial configuration tool for the M801-RGB and other Redragon gaming mice and keyboards (see --list-models)")
         .arg(clap::Arg::new("screenshot").long("screenshot").value_name("FILE.PNG").help("Render a scene to a PNG and exit (no window)"))
-        .arg(clap::Arg::new("scene").long("scene").value_name("NAME").default_value("main").help("Scene for --screenshot: main dpi light info led0..led7 btnmenu sub_basic firekey assignkey combokey macro macro1 macro_rec macro_long newmacro perm select select_many nodevice; keyboards: main light info kled0.. keymenu keymedia keyset assignkey"))
+        .arg(clap::Arg::new("scene").long("scene").value_name("NAME").default_value("main").help("Scene for --screenshot: main dpi light info led0..led7 btnmenu sub_basic firekey assignkey combokey macro macro1 macro_rec macro_long newmacro perm select select_many nodevice live; keyboards: main light info kled0.. keymenu keymedia keyset assignkey"))
         .arg(clap::Arg::new("lang").long("lang").value_name("tc|sc|pt|en|ru").help("UI language (default: saved choice, then M801_LANG, then Traditional Chinese like the original)"))
         .arg(clap::Arg::new("bundled-fonts").long("bundled-fonts").action(clap::ArgAction::SetTrue).help("Ignore system Microsoft JhengHei and use the bundled fonts"))
         .arg(clap::Arg::new("device-dump").long("device-dump").action(clap::ArgAction::SetTrue).help("Print the configuration stored on the connected mouse and exit"))
@@ -348,6 +348,20 @@ fn main() {
         return;
     }
     if args.get_flag("device-dump") {
+        // a keyboard answers none of the reports the mouse path reads: it used to be sent down
+        // it anyway and the dump died on the stall the keyboard answered with
+        if let Ok(d) = open_cli() {
+            if let Some(kb) = d.found.model.kb {
+                match kbd::read_config(&d, kb) {
+                    Ok(c) => print!("{}", kbd::dump(&d, kb, &c)),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+        }
         match open_cli().and_then(|d| device::read_config(&d).map(|c| (d, c))) {
             Ok((d, c)) => {
                 println!("{} ({}, rev {:04x})  device {}  active profile {}", d.found.model.name, d.found.model.key, d.found.bcd, d.path.display(), c.active + 1);

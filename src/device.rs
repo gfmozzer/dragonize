@@ -410,10 +410,29 @@ pub fn install_udev_rule() -> Result<(), String> {
 fn device_id(f: &Found) -> String {
     let password = f.model.kb.is_some_and(|k| !k.byk && !k.xy && k.via.is_none() && k.hs.is_none() && k.jl.is_none() && !k.du && !k.mk && !k.mg);
     let compx = matches!(f.model.proto, models::Proto::Compx | models::Proto::CompxFeature);
-    if !password && !compx {
+    // HidServ keyboards answer no name, but the key table they hold is their layout's
+    let layout = f.model.kb.is_some_and(|k| k.hs.is_some());
+    if !password && !compx && !layout {
         return "nothing it reports tells these apart".into();
     }
     let Ok(d) = Device::open(f) else { return "cannot be opened".into() };
+    if layout {
+        let Ok(c) = crate::kbd::read_config(&d, f.model.kb.expect("keyboard")) else {
+            return "the key table could not be read".into();
+        };
+        let mut v: Vec<(usize, usize, &str)> = models::MODELS
+            .iter()
+            .filter(|m| m.vid == f.model.vid && m.pid == f.model.pid)
+            .filter_map(|m| m.kb.map(|kb| (kb, m.name)))
+            .map(|(kb, name)| {
+                let (hit, of) = crate::kbd::layout_score(kb, &c.matrix);
+                (hit, of, name)
+            })
+            .collect();
+        v.sort_by_key(|&(hit, of, _)| (std::cmp::Reverse(hit), of));
+        let top: Vec<String> = v.iter().take(6).map(|(h, o, n)| format!("{n} {h}/{o}")).collect();
+        return format!("key table matches: {}", top.join(", "));
+    }
     if password {
         // on the dongle and on the CDevG5KB cable the password is another transport, so asking
         // for it the way kbd.rs does answers nothing (issue #2)

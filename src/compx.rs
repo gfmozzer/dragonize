@@ -458,3 +458,96 @@ mod tests {
         assert_eq!((g[2], g[4], g[0xc]), (3, 0, 31));
     }
 }
+
+/// Read-only: asks the mouse the same harmless question several different ways and prints every
+/// input report that comes back, raw. Nothing here writes a setting; command 1 is the driver's
+/// own CheckPsd challenge and command 8 reads the settings flash.
+///
+/// A mouse that answers none of the shapes the registry expects leaves nothing to go on but the
+/// bytes themselves, and the reporter of an issue is the only one who can produce them (issue
+/// #9: an M656 whose reports are both fifteen bytes long and which stays silent anyway).
+pub fn probe(d: &Device) -> String {
+    // these bytes only mean "ask" to a CompX mouse. On another family the same packet is some
+    // other command of that family's protocol, which could write, so it is never sent to one.
+    let proto = d.found.model.proto;
+    if !matches!(proto, crate::models::Proto::Compx | crate::models::Proto::CompxFeature) {
+        return format!("{} speaks {proto:?}, not CompX, and this probe is only for CompX mice\n", d.found.model.name);
+    }
+    let mut s = format!("node: {}\n", d.path.display());
+    match std::fs::read(d.found.hidraw_sys().join("device/report_descriptor")) {
+        Ok(rd) => s += &format!("declares: {}\n\n", crate::hid::Desc::of(&rd).summary()),
+        Err(e) => s += &format!("declares: report descriptor unreadable ({e})\n\n"),
+    }
+
+    // (what it is called, send as a feature report, report id, how many bytes go out)
+    let ways: [(&str, bool, u8, usize); 6] = [
+        ("feature report 8, 15 bytes (what 1.1.8 sends)", true, 8, 15),
+        ("feature report 8, 16 bytes", true, 8, 16),
+        ("feature report 8, 17 bytes (what 1.0.6 sent)", true, 8, 17),
+        ("feature report 7, 8 bytes", true, 7, 8),
+        ("feature report 7, 15 bytes", true, 7, 15),
+        ("output report 8, 17 bytes (the wired path)", false, 8, 17),
+    ];
+    // command 1 is CheckPsd with the driver's own challenge; command 8 reads ten bytes of the
+    // settings flash at zero. Both only ask.
+    let asks: [(&str, [u8; 17]); 2] = [
+        ("CheckPsd", packet(1, 0, &[0x11, 0x22, 0x33, 0x44], 8)),
+        ("read flash at 0", packet(8, 0, &[], 10)),
+    ];
+
+    for (what, feature, id, size) in ways {
+        for (name, base) in &asks {
+            let mut p = *base;
+            p[0] = id;
+            if size < p.len() {
+                // the check byte closes the packet wherever it ends
+                p[size - 1] = chk(&p[..size - 1]);
+            }
+            let sent = &p[..size.min(p.len())];
+            s += &format!("{what}, {name}\n  out: {}\n", hex(sent));
+
+            // anything still queued belongs to the previous attempt
+            while matches!(d.read_report(0), Ok(Some(_))) {}
+            let r = match feature {
+                true => d.set_feature(sent, sent.len()).map(|_| ()),
+                false => d.write_report(sent).map(|_| ()),
+            };
+            if let Err(e) = r {
+                s += &format!("  send failed: {e}\n\n");
+                continue;
+            }
+
+            let t = std::time::Instant::now();
+            let mut seen: Vec<Vec<u8>> = Vec::new();
+            while t.elapsed() < std::time::Duration::from_millis(700) && seen.len() < 24 {
+                match d.read_report(100) {
+                    Ok(Some(b)) => seen.push(b),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        s += &format!("  read failed: {e}\n");
+                        break;
+                    }
+                }
+            }
+            if seen.is_empty() {
+                s += "  in: nothing\n\n";
+                continue;
+            }
+            // movement reports would bury the answer, so each report id is shown once with a count
+            let mut ids: Vec<u8> = seen.iter().filter_map(|b| b.first().copied()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            for want in ids {
+                let of_id: Vec<&Vec<u8>> = seen.iter().filter(|b| b.first() == Some(&want)).collect();
+                s += &format!("  in: report {want} x{}, first {}\n", of_id.len(), hex(of_id[0]));
+            }
+            s += "\n";
+        }
+    }
+    s += "Nothing above wrote a setting to the mouse.\n";
+    s
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+}

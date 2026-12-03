@@ -239,6 +239,7 @@ fn main() {
         .arg(clap::Arg::new("device-roundtrip").long("device-roundtrip").action(clap::ArgAction::SetTrue).help("Check that reading the mouse into the app and encoding it back changes no byte (no write)"))
         .arg(clap::Arg::new("device-apply").long("device-apply").action(clap::ArgAction::SetTrue).help("Run the Apply button's device path (write, reconnect, reopen) with the saved profiles, after --scene if one is given, and exit"))
         .arg(clap::Arg::new("dongle-dump").long("dongle-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a device on its 2.4 GHz dongle answers with (their layout is not decoded yet)"))
+        .arg(clap::Arg::new("compx-probe").long("compx-probe").action(clap::ArgAction::SetTrue).help("Ask a CompX mouse the same harmless question several ways and print every reply raw (reads only, writes nothing)"))
         .arg(clap::Arg::new("kbd-dump").long("kbd-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a CDevG5KB keyboard answers with on the cable (their layout is not decoded yet)"))
         .arg(clap::Arg::new("watch-devices").long("watch-devices").action(clap::ArgAction::SetTrue).help("Print what the window would do each time a device is plugged or unplugged, and exit on Ctrl-C"))
         .arg(clap::Arg::new("diagnose").long("diagnose").action(clap::ArgAction::SetTrue).help("Report why the mouse can or cannot be used on this machine"))
@@ -325,6 +326,16 @@ fn main() {
                     std::process::exit(1);
                 }
             },
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get_flag("compx-probe") {
+        match open_cli() {
+            Ok(d) => print!("{}", compx::probe(&d)),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);

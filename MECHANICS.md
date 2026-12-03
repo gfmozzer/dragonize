@@ -89,6 +89,14 @@ any slot that does, else the slot in use, which takes it. Reading it as slot 0
 showed red whatever the keyboard was lit in and threw away the slot the user
 had picked. The shade box next to the slots is drawn from the slot's own hue
 for the same reason; it used to be a fixed red image.
+The mode that lights every key on its own (`Kbd::custom_hw`, 20 "Coastal" on
+the HidServ keyboards) keeps a colour per key, read and written where the
+lighting is. That table and the key table hold the same matrix the other way
+round: the key table runs down its columns, the colour table across its rows
+(`kbd::hs_colour`), so a key's colour is nowhere near its key table entry. The
+Keys tab paints them, the photo and its key rectangles being the only place the
+app has to point at one key.
+
 A HidServ keyboard answers its whole key table, but not in the order the layout
 numbers its keys in (`kbd::hs_slot`): the layout counts a package table laid out
 in columns of eight, the keyboard packs the same table in columns of six with

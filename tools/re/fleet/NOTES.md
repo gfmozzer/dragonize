@@ -339,12 +339,16 @@ dongle); `fleet/gen_wl_ids.py` reads it out of every keyboard package into `src/
   data1.hdr / data1.cab / data2.cab. Carve those three by that header and `unshield x data1.cab`
   unpacks the payload (`tools/re/fleet/isx.py` style; innoextract, 7z and unar all refuse it).
 - **The lighting address space** (cmd 05 read / 06 write) holds, on a K552: the three profiles'
-  mode blocks at 0, 0x2a, 0x54 (`HS_LIGHT`), the key table from 0x80, and from 0x5c2 a block
-  repeating every **0x200** per profile that starts with the seven colour slots. 0x622 onwards
-  is writable storage that reads back what is written and is big enough for 0x7e colours of 3
-  bytes, which is where mode 20 ("Coastal", the per-key colour mode gen_hidserv skips) most
-  likely keeps them, but confirming the key order needs the keyboard in that mode and an eye
-  on it, so dragonize does not write there.
+  mode blocks at 0, 0x2a, 0x54 (`HS_LIGHT`), the key table from 0x80, and the **per-key colours**
+  of mode 20 ("Coastal", which gen_hidserv skips) at **0x580 + profile * 0x200**, 0x7e entries
+  of 3 bytes RGB.
+- **The colour table runs across the matrix the key table runs down** (dragonize
+  `kbd::hs_colour`): `colour = slot % 6 * 21 + slot / 6`. Read off a real K552 on 2026-12-03 by
+  writing single entries with the keyboard in mode 20 and being told which key lit: entries 21
+  to 27 are the "'", 1, 2, 3, 4, 5, 6 of one row, whose key table slots are 1, 7, 13, 19, 25,
+  31, 37. Checked the other way with Esc, Q, Space, Enter, F10, left arrow and right Ctrl, 7 of
+  7, and then end to end through dragonize, which reads back every colour the keyboard was left
+  holding and writes new ones without disturbing them.
 
 ## Shinetek (SOUI) keyboards K513 / K512 / K515 (advinst.x/cab, `gen_shinetek.py`, Kbd.st)
 - K513RGB.exe decompiled (ghidra/out/shinetek-k513.c, objdump in the scratchpad for the asm).

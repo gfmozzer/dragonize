@@ -231,13 +231,13 @@ fn main() {
         .version(APP_VERSION)
         .about("Dragonize: unofficial configuration tool for the M801-RGB and other Redragon gaming mice and keyboards (see --list-models)")
         .arg(clap::Arg::new("screenshot").long("screenshot").value_name("FILE.PNG").help("Render a scene to a PNG and exit (no window)"))
-        .arg(clap::Arg::new("scene").long("scene").value_name("NAME").default_value("main").help("Scene for --screenshot: main dpi light info led0..led7 btnmenu sub_basic firekey assignkey combokey macro macro1 macro_rec macro_long newmacro perm select select_many nodevice live; keyboards: main light info kled0.. keymenu keymedia keyset assignkey"))
+        .arg(clap::Arg::new("scene").long("scene").value_name("NAME").default_value("main").help("Scene for --screenshot: main dpi light info led0..led7 btnmenu sub_basic firekey assignkey combokey macro macro1 macro_rec macro_long newmacro perm select select_many nodevice live; keyboards also: kcolor; keyboards: main light info kled0.. keymenu keymedia keyset assignkey"))
         .arg(clap::Arg::new("lang").long("lang").value_name("tc|sc|pt|en|ru").help("UI language (default: saved choice, then M801_LANG, then Traditional Chinese like the original)"))
         .arg(clap::Arg::new("bundled-fonts").long("bundled-fonts").action(clap::ArgAction::SetTrue).help("Ignore system Microsoft JhengHei and use the bundled fonts"))
         .arg(clap::Arg::new("device-dump").long("device-dump").action(clap::ArgAction::SetTrue).help("Print the configuration stored on the connected mouse and exit"))
         .arg(clap::Arg::new("device-load").long("device-load").value_names(["FILE.pfd", "PROFILE"]).num_args(2).help("Write a saved profile to on-device profile 1-5 (same path as Apply) and exit"))
         .arg(clap::Arg::new("device-roundtrip").long("device-roundtrip").action(clap::ArgAction::SetTrue).help("Check that reading the mouse into the app and encoding it back changes no byte (no write)"))
-        .arg(clap::Arg::new("device-apply").long("device-apply").action(clap::ArgAction::SetTrue).help("Run the Apply button's device path (write, reconnect, reopen) with the saved profiles and exit"))
+        .arg(clap::Arg::new("device-apply").long("device-apply").action(clap::ArgAction::SetTrue).help("Run the Apply button's device path (write, reconnect, reopen) with the saved profiles, after --scene if one is given, and exit"))
         .arg(clap::Arg::new("dongle-dump").long("dongle-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a device on its 2.4 GHz dongle answers with (their layout is not decoded yet)"))
         .arg(clap::Arg::new("kbd-dump").long("kbd-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a CDevG5KB keyboard answers with on the cable (their layout is not decoded yet)"))
         .arg(clap::Arg::new("diagnose").long("diagnose").action(clap::ArgAction::SetTrue).help("Report why the mouse can or cannot be used on this machine"))
@@ -472,8 +472,16 @@ fn main() {
     if let Some(out) = args.get_one::<String>("screenshot") {
         // scenes start from factory defaults so they compare against the original's captures
         let tmp = std::env::temp_dir().join(format!("m801-scene-{}", std::process::id()));
-        let mut state = State::new(tmp.clone(), lang);
-        state.scene(args.get_one::<String>("scene").unwrap(), &res.strs);
+        let scene = args.get_one::<String>("scene").unwrap();
+        // the live scenes render whatever is plugged in, so they use the real profiles and the
+        // model chosen for that port; the rest start from factory defaults, to compare against
+        // the original's captures
+        let live = scene.starts_with("live");
+        let mut state = State::new(if live { dir.clone() } else { tmp.clone() }, lang);
+        if let Some(u) = args.get_one::<String>("usb") {
+            state.aim(u);
+        }
+        state.scene(scene, &res.strs);
         let mut canvas = Canvas::new(WIN_W, WIN_H);
         let inp = Input { mouse: (-1, -1), ..Default::default() };
         state.frame(&res, &mut canvas, inp);
@@ -490,6 +498,12 @@ fn main() {
             state.choose(&d.found);
         }
         state.attach_device();
+        // --scene edits what was just read, so an Apply can be driven from the command line
+        // the way the window drives it (the device write paths are checked that way)
+        let scene = args.get_one::<String>("scene").unwrap();
+        if scene != "main" {
+            state.scene(scene, &res.strs);
+        }
         match state.apply_to_device() {
             Ok(()) => println!("applied, reconnected and reopened: {}", state.device_path().unwrap_or_default()),
             Err(e) => {

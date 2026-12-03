@@ -521,6 +521,10 @@ enum Cmd {
 
 pub struct State {
     pub tab: usize,
+    /// Keys tab: painting the per-key colours instead of setting functions, and the
+    /// palette slot a click paints with (`Kbd::custom_hw`).
+    kpaint: bool,
+    kbrush: usize,
     pub profiles: Vec<Profile>,
     saved: Vec<Profile>,
     pub cur: usize,
@@ -594,6 +598,8 @@ impl State {
         let (profiles, macros) = Self::load_dir(&dir);
         let mut st = State {
             tab: 0,
+            kpaint: false,
+            kbrush: 0,
             saved: profiles.clone(),
             profiles,
             cur: 0,
@@ -803,6 +809,11 @@ impl State {
 
 
     /// Picks the mouse to configure (before `attach_device`).
+    /// The USB port the window is to work on, as --usb names it.
+    pub fn aim(&mut self, usb: &str) {
+        self.target = Some(usb.to_string());
+    }
+
     pub fn choose(&mut self, f: &crate::device::Found) {
         self.target = Some(f.usb_name());
         let _ = std::fs::create_dir_all(&self.base);
@@ -1830,6 +1841,29 @@ impl State {
         !kb.hs_keys() || kb.keys.get(k).is_some_and(|key| crate::kbd::hs_slot(key.matrix).is_some())
     }
 
+    /// The palette the per-key mode paints from.
+    fn kpalette(&self, kb: &crate::kbd::Kbd) -> [u32; crate::kbd::COLORS] {
+        match (&self.kprof, kb.custom_index()) {
+            (Some(pr), Some(i)) => pr.palettes.get(i).copied().unwrap_or(kb.default_palette()),
+            _ => kb.default_palette(),
+        }
+    }
+
+    /// The colour this key is painted, when the keyboard has a per-key mode and one is set.
+    fn kcolour(&self, kb: &crate::kbd::Kbd, k: usize) -> Option<u32> {
+        let pr = self.kprof.as_ref()?;
+        let m = kb.keys.get(k)?.matrix as usize;
+        pr.cfg.colours.get(m).copied().filter(|&c| c != u32::MAX)
+    }
+
+    fn kset_colour(&mut self, kb: &crate::kbd::Kbd, k: usize, c: u32) {
+        let (Some(pr), Some(key)) = (&mut self.kprof, kb.keys.get(k)) else { return };
+        if pr.cfg.colours.len() < crate::kbd::MATRIX {
+            pr.cfg.colours = vec![u32::MAX; crate::kbd::MATRIX];
+        }
+        pr.cfg.colours[key.matrix as usize] = c;
+    }
+
     fn kcode(&self, k: usize) -> u32 {
         match (crate::models::current().kb, &self.kprof) {
             (Some(kb), Some(pr)) => kb.keys.get(k).map(|key| pr.cfg.matrix[key.matrix as usize]).unwrap_or(0),
@@ -1881,19 +1915,43 @@ impl State {
             Some(Layer::Menu(m)) => match m.owner { MenuOwner::Key(k) => Some(k), _ => None },
             _ => None,
         };
+        // the keyboards with a mode that lights every key on its own are painted here, the photo
+        // and its key rectangles being the only place the app has to point at one key
+        let paint = kb.custom_index().is_some() && self.kpaint;
+        if kb.custom_index().is_some() {
+            for (j, lbl) in [s.s("KBD", 20), s.s("KBD", 21)].into_iter().enumerate() {
+                let st = TextStyle::new(11.0, Weight::Regular, rgb(0xdcdcdc));
+                let r = Rect::new(104 + 84 * j as i32, 204, 80, 18);
+                let on = paint == (j == 1);
+                p.fill(r, rgb(if on { 0x8c0000 } else if self.hover(0, r) { 0x3a3a3a } else { 0x242424 }));
+                p.cv.frame(r, 1, rgb(if on { 0xff4d5a } else { 0x6e6e6e }));
+                p.text_in(r, &lbl, &st);
+                if self.pressed(0, r) {
+                    self.kpaint = j == 1;
+                }
+            }
+        }
         let mut hot = None;
         for (i, k) in kb.keys.iter().enumerate() {
             let r = Rect::new(ox + k.x as i32, oy + k.y as i32, k.w as i32, k.h as i32);
             let code = self.kcode(i);
-            // an unset entry is one the app leaves as the keyboard has it, which is not a change
-            if k.default != u32::MAX && code != u32::MAX && code != k.default {
+            if paint {
+                if let Some(c) = self.kcolour(kb, i) {
+                    p.fill(r, Rgba((c >> 16) as u8, (c >> 8) as u8, c as u8, 190));
+                }
+            } else if k.default != u32::MAX && code != u32::MAX && code != k.default {
+                // an unset entry is one the app leaves as the keyboard has it, not a change
                 p.fill(r, Rgba(230, 0, 18, 110));
             }
             if self.hover(0, r) || menu_key == Some(i) {
                 p.cv.frame(r, 1, WHITE);
                 hot = Some(i);
             }
-            if self.pressed(0, r) && self.kremap(kb, i) {
+            if paint && self.pressed(0, r) {
+                let c = self.kpalette(kb)[self.kbrush];
+                self.kset_colour(kb, i, c);
+            }
+            if !paint && self.pressed(0, r) && self.kremap(kb, i) {
                 let items = self.key_menu(s, i);
                 let h = MENU_ITEM_H * items.len() as i32;
                 let x = (r.x + r.w / 2).min(WIN_W - MENU_W - 4);
@@ -1901,7 +1959,39 @@ impl State {
                 self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Key(i), items, x, y, open: None, armed: false })));
             }
         }
+        if paint {
+            // the seven slots of the per-key mode's palette, and a hue bar that recolours the
+            // one in hand, this tab having no room for the square picker of the lighting tab
+            let pal = self.kpalette(kb);
+            for j in 0..crate::kbd::COLORS {
+                let r = Rect::new(110 + 26 * j as i32, 474, 24, 24);
+                p.tint("swatch_mask", r.x, r.y, rgb(pal[j]));
+                if self.kbrush == j {
+                    let c = pal[j];
+                    let luma = ((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255);
+                    p.tint("check_mask", r.x + 4, r.y + 4, if luma > 1500 { rgb(0x000000) } else { WHITE });
+                }
+                if self.pressed(0, r) {
+                    self.kbrush = j;
+                }
+            }
+            let bar = Rect::new(320, 474, 300, 24);
+            for xx in 0..bar.w {
+                p.cv.fill(Rect::new(bar.x + xx, bar.y, 1, bar.h), rgb(hue_at(xx as f32 / (bar.w - 1) as f32)));
+            }
+            p.cv.frame(bar, 1, rgb(0x555555));
+            if self.pressed(0, bar) {
+                let t = (self.inp.mouse.0 - bar.x) as f32 / (bar.w - 1) as f32;
+                let (brush, c) = (self.kbrush, hue_at(t.clamp(0.0, 1.0)));
+                if let (Some(pr), Some(i)) = (&mut self.kprof, kb.custom_index()) {
+                    if let Some(pal) = pr.palettes.get_mut(i) {
+                        pal[brush] = c;
+                    }
+                }
+            }
+        }
         let line = match hot {
+            _ if paint => s.s("KBD", 22),
             // a key the keyboard answers outside its packed table (`kbd::hs_slot`): say so rather than
             // offer a remap that would land on another key
             Some(i) if !self.kremap(kb, i) => s.s("KBD", 19),
@@ -2987,6 +3077,14 @@ impl State {
                     self.kset(20, kb.code(&crate::kbd::KFunc::Mouse(0)));
                     self.kset(30, kb.code(&crate::kbd::KFunc::Media(0xe9)));
                 }
+                // the per-key colour painting of the Keys tab, with a few keys already painted
+                "kcolor" => {
+                    let kb = crate::models::current().kb.expect("keyboard");
+                    self.kpaint = true;
+                    for (i, c) in [(0usize, 0xff0000u32), (1, 0x00ff00), (2, 0x0000ff), (30, 0xffff00), (31, 0x00ffff)] {
+                        self.kset_colour(kb, i, c);
+                    }
+                }
                 "assignkey" => self.layers.push(Layer::Dialog(Dialog::AssignKey { button: 20, key: String::new() })),
                 n if n.starts_with("kled") => {
                     self.tab = 1;
@@ -3019,16 +3117,15 @@ impl State {
             "perm" => self.layers.push(Layer::Dialog(Dialog::Permission)),
             // what the live window shows with whatever is plugged in right now, which no other
             // scene can show: the device switcher, the names the devices answered with
-            "live" | "live_light" => {
-                let found = crate::device::scan();
-                if let Some(f) = found.first() {
-                    self.choose(f);
-                }
+            "live" | "live_light" | "live_paint" => {
+                // attach_device picks the model the user chose for this port, which is what the
+                // window shows; choosing here instead would overwrite that choice
                 self.enable_hotplug();
                 self.attach_device();
                 if name == "live_light" {
                     self.tab = 1;
                 }
+                self.kpaint = name == "live_paint";
             }
             "nodevice" => {
                 // hot-plug window with nothing plugged (the scan is not repeated for a still)
@@ -3235,6 +3332,21 @@ fn blink() -> bool {
     use std::sync::OnceLock;
     static T0: OnceLock<Instant> = OnceLock::new();
     (T0.get_or_init(Instant::now).elapsed().as_millis() / 530) % 2 == 0
+}
+
+/// The full hue wheel across 0..1, for the bar the per-key palette is recoloured from.
+fn hue_at(t: f32) -> u32 {
+    let h = (t * 6.0).clamp(0.0, 6.0);
+    let (i, f) = (h as u32 % 6, h.fract());
+    let (up, down) = ((f * 255.0) as u32, (255.0 - f * 255.0) as u32);
+    match i {
+        0 => 0xff0000 | up << 8,
+        1 => 0x00ff00 | down << 16,
+        2 => 0x00ff00 | up,
+        3 => 0x0000ff | down << 8,
+        4 => 0x0000ff | up << 16,
+        _ => 0xff0000 | down,
+    }
 }
 
 fn hue_of(c: u32) -> (f32, f32, f32) {

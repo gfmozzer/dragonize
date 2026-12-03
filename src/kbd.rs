@@ -250,8 +250,11 @@ impl Kbd {
     }
 
     /// Hardware code of the custom (per-key colour) mode, when the keyboard has one.
+    /// The mode that lights every key on its own, which is 21 where the app met it first and
+    /// 20 ("Coastal") on the HidServ keyboards.
     pub fn custom_hw(&self) -> Option<u8> {
-        self.leds.iter().any(|l| l.hw == 21).then_some(21)
+        let want = if self.hs.is_some() { 20 } else { 21 };
+        self.leds.iter().any(|l| l.hw == want).then_some(want)
     }
 
     pub fn custom_index(&self) -> Option<usize> {
@@ -468,9 +471,17 @@ pub struct Light {
 pub struct KbConfig {
     pub general: Vec<u8>,
     pub matrix: Vec<u32>,
+    /// One colour per key of the layout, by `Key::matrix` as `matrix` is, for the mode that
+    /// lights each key on its own (`Kbd::custom_hw`). Empty when the keyboard has no such mode,
+    /// `u32::MAX` for a key whose colour is not known.
+    pub colours: Vec<u32>,
 }
 
 impl KbConfig {
+    pub fn new(general: Vec<u8>, matrix: Vec<u32>) -> KbConfig {
+        KbConfig { general, matrix, colours: Vec::new() }
+    }
+
     pub fn blank(kb: &Kbd) -> KbConfig {
         // VIA: no default keymap known, HidServ: Fn / macro entries; u32::MAX = keep what the
         // keyboard has
@@ -480,7 +491,7 @@ impl KbConfig {
                 matrix[k.matrix as usize] = k.default;
             }
         }
-        let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix };
+        let mut c = KbConfig::new(vec![0; kb.glen as usize], matrix);
         // never "everything off": first ordinary mode, full brightness, mid speed
         for i in 0..kb.leds.len() {
             let speed = (kb.speed.len() / 2) as u8;
@@ -541,6 +552,7 @@ pub fn merged(kb: &Kbd, current: &KbConfig, want: &KbConfig) -> KbConfig {
             *n = w;
         }
     }
+    new.colours = want.colours.clone();
     new.set_mode(kb, want.mode(kb), kb.custom_index());
     for i in 0..kb.leds.len() {
         new.set_light(kb, i, want.light(kb, i));
@@ -557,6 +569,7 @@ pub fn same_settings(kb: &Kbd, a: &KbConfig, b: &KbConfig) -> bool {
         let (la, lb) = (a.light(kb, a.mode(kb)), b.light(kb, b.mode(kb)));
         let colourful = |l: Light| (kb.hs.is_some() || kb.du) && l.color as usize >= COLORS;
         return a.matrix == b.matrix
+            && a.colours == b.colours
             && a.mode(kb) == b.mode(kb)
             && (la.speed, la.bright, colourful(la)) == (lb.speed, lb.bright, colourful(lb));
     }
@@ -575,6 +588,21 @@ pub fn same_settings(kb: &Kbd, a: &KbConfig, b: &KbConfig) -> bool {
 /// Reading one as the other marked every key as changed and would have written a remapped key
 /// into another key's entry. Rows 6 and 7 have no place in the packed table and are answered
 /// elsewhere, so they have no slot here; `hs_slots` finds those by what they hold.
+/// The per-key colours, read and written as the lighting is (05 / 06), hold one RGB triple per
+/// key of the matrix at `HS_KEYCOLOR + profile * HS_KC_STRIDE`. 0x17a of the 0x200 are used.
+pub const HS_KEYCOLOR: u16 = 0x580;
+pub const HS_KC_STRIDE: u16 = 0x200;
+
+/// Where a key's colour sits in that table, given its slot in the key table (`hs_slot`).
+///
+/// The two tables hold the same matrix the other way round: the key table goes down its columns
+/// (slot = column * 6 + row), the colour table across its rows. Read off a K552 on 2026-12-03
+/// by lighting single entries and reading the keyboard: entries 21 to 27 are the "'", 1, 2, 3,
+/// 4, 5, 6 of one row, whose key table slots are 1, 7, 13, 19, 25, 31, 37.
+pub fn hs_colour(slot: usize) -> usize {
+    slot % 6 * (HS_ENTRIES / 6) + slot / 6
+}
+
 pub fn hs_slot(matrix: u8) -> Option<usize> {
     let k = (matrix as usize).checked_sub(8)?;
     (k % 8 < 6).then(|| k / 8 * 6 + k % 8).filter(|&i| i < HS_ENTRIES)
@@ -664,6 +692,10 @@ impl KbProfile {
         let _ = writeln!(o, "General={}", hex(&self.cfg.general));
         let m: Vec<u8> = self.cfg.matrix.iter().flat_map(|c| c.to_le_bytes()).collect();
         let _ = writeln!(o, "Matrix={}", hex(&m));
+        if self.cfg.colours.iter().any(|&c| c != u32::MAX) {
+            let c: Vec<u8> = self.cfg.colours.iter().flat_map(|c| c.to_le_bytes()).collect();
+            let _ = writeln!(o, "Colours={}", hex(&c));
+        }
         for (i, p) in self.palettes.iter().enumerate() {
             let _ = writeln!(o, "Palette{i}={}", p.iter().map(|c| format!("{c:06x}")).collect::<Vec<_>>().join(","));
         }
@@ -686,6 +718,8 @@ impl KbProfile {
             return None;
         }
         let matrix = m.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let colours = sec.get("Colours").and_then(|v| unhex(v)).filter(|c| c.len() == MATRIX * 4).map_or_else(
+            Vec::new, |c| c.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
         let palettes = (0..kb.leds.len())
             .map(|i| {
                 let mut p = kb.default_palette();
@@ -697,7 +731,7 @@ impl KbProfile {
                 p
             })
             .collect();
-        Some(KbProfile { cfg: KbConfig { general, matrix }, palettes })
+        Some(KbProfile { cfg: KbConfig { general, matrix, colours }, palettes })
     }
 }
 
@@ -806,7 +840,7 @@ fn via_read(d: &Device, kb: &Kbd, v: &Via) -> std::io::Result<KbConfig> {
         let a = via_cmd(d, &[0x04, 0, r, c])?;
         matrix[k.matrix as usize] = (a[4] as u32) << 8 | a[5] as u32;
     }
-    let mut cfg = KbConfig { general: vec![0; kb.glen as usize], matrix };
+    let mut cfg = KbConfig::new(vec![0; kb.glen as usize], matrix);
     let get = |id: u8| -> std::io::Result<Vec<u8>> { if id == 0 { Ok(vec![0; 8]) } else { via_cmd(d, &[0x08, v.ch, id]) } };
     let (b, e, s) = (get(v.bright)?[3], get(v.effect)?[3], get(v.speed)?[3]);
     if let Some(i) = kb.leds.iter().position(|l| l.hw == e) {
@@ -913,12 +947,24 @@ fn hs_read(d: &Device, kb: &Kbd, h: &Hs) -> std::io::Result<KbConfig> {
     // left unset, which is "as the keyboard has it"
     let table = hs_table(d, h, profile)?;
     let mut matrix = vec![u32::MAX; MATRIX];
+    let mut colours = Vec::new();
+    if kb.custom_hw().is_some() {
+        let c = hs_cmds(d, 0x05, HS_KEYCOLOR + profile as u16 * HS_KC_STRIDE, 3 * HS_ENTRIES)?;
+        colours = vec![u32::MAX; MATRIX];
+        for k in kb.keys {
+            let Some(i) = hs_slot(k.matrix).map(hs_colour) else { continue };
+            if let Some(b) = c.get(3 * i..3 * i + 3) {
+                colours[k.matrix as usize] = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            }
+        }
+    }
     for k in kb.keys {
         if let Some(v) = hs_slot(k.matrix).and_then(|i| table.get(i)) {
             matrix[k.matrix as usize] = *v;
         }
     }
-    let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix };
+    let mut c = KbConfig::new(vec![0; kb.glen as usize], matrix);
+    c.colours = colours;
     let b = &l[8..];
     c.general[..5].copy_from_slice(&[profile, b[5], b[6], b[7], b[4]]);
     if let Some(i) = kb.leds.iter().position(|m| m.hw == b[0]) {
@@ -961,19 +1007,35 @@ pub fn dump(d: &Device, kb: &Kbd, c: &KbConfig) -> String {
             }
         }
     }
+    let painted: Vec<String> = kb
+        .keys
+        .iter()
+        .filter_map(|k| {
+            let v = c.colours.get(k.matrix as usize).copied().filter(|&v| v != u32::MAX && v != 0)?;
+            Some(format!("{:06x}=#{v:06x}", k.default))
+        })
+        .collect();
+    if !painted.is_empty() {
+        let _ = writeln!(o, "per-key colours ({}): {}", painted.len(), painted.join(" "));
+    }
     o
 }
 
 /// The key table exactly as the keyboard holds it, which is not the order the layout numbers
 /// its keys in (`hs_slot`). `--device-dump` prints it, so the two can be compared.
-pub fn hs_table(d: &Device, h: &Hs, profile: u8) -> std::io::Result<Vec<u32>> {
-    let size = HS_ENTRIES * 3;
+/// `size` bytes from `off`, in the 0x38 the protocol carries at a time.
+pub fn hs_cmds(d: &Device, cmd: u8, off: u16, size: usize) -> std::io::Result<Vec<u8>> {
     let mut t = Vec::with_capacity(size);
     while t.len() < size {
         let n = (size - t.len()).min(0x38);
-        let r = hs_cmd(d, 0x07, profile as u16 * h.stride + t.len() as u16, n as u8, &[])?;
+        let r = hs_cmd(d, cmd, off + t.len() as u16, n as u8, &[])?;
         t.extend_from_slice(r.get(8..8 + n).ok_or_else(|| std::io::Error::other("short answer"))?);
     }
+    Ok(t)
+}
+
+pub fn hs_table(d: &Device, h: &Hs, profile: u8) -> std::io::Result<Vec<u32>> {
+    let t = hs_cmds(d, 0x07, profile as u16 * h.stride, HS_ENTRIES * 3)?;
     Ok(t.chunks(3).map(|e| e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16).collect())
 }
 
@@ -982,7 +1044,7 @@ pub fn hs_table(d: &Device, h: &Hs, profile: u8) -> std::io::Result<Vec<u32>> {
 /// `table` is the key table as the keyboard answered it, which is the only thing that may be
 /// written back over: a chunk carries the slots around the changed one too, and the app knows
 /// where only nine in ten of them belong (`hs_slot`).
-pub fn hs_packets(kb: &Kbd, h: &Hs, table: &[u32], new: &KbConfig, current: &KbConfig, palettes: &[[u32; COLORS]]) -> Vec<[u8; 64]> {
+pub fn hs_packets(kb: &Kbd, h: &Hs, table: &[u32], kcol: &[u8], new: &KbConfig, current: &KbConfig, palettes: &[[u32; COLORS]]) -> Vec<[u8; 64]> {
     let profile = current.general.first().copied().unwrap_or(0).min(2) as u16;
     let mut out = vec![hs_packet(0x01, 0, 0, &[])];
     // the keyboard's own order (`hs_slot`), not the layout's: a key with no slot of its own
@@ -1002,6 +1064,27 @@ pub fn hs_packets(kb: &Kbd, h: &Hs, table: &[u32], new: &KbConfig, current: &KbC
         let end = (off + 0x38).min(t.len());
         if t[off..end] != old[off..end] {
             out.push(hs_packet(0x08, profile * h.stride + off as u16, (end - off) as u8, &t[off..end]));
+        }
+    }
+    // the per-key colours, in the other table's order (`hs_colour`), with the same rule: only
+    // the chunks that changed, over what the keyboard answered with
+    if kb.custom_hw().is_some() && kcol.len() == 3 * HS_ENTRIES {
+        let mut c = kcol.to_vec();
+        for k in kb.keys {
+            let i = match (hs_slot(k.matrix).map(hs_colour), new.colours.get(k.matrix as usize)) {
+                (Some(i), Some(&v)) if v != u32::MAX => {
+                    c[3 * i..3 * i + 3].copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+                    i
+                }
+                _ => continue,
+            };
+            debug_assert!(3 * i + 3 <= c.len());
+        }
+        for off in (0..c.len()).step_by(0x38) {
+            let end = (off + 0x38).min(c.len());
+            if c[off..end] != kcol[off..end] {
+                out.push(hs_packet(0x06, HS_KEYCOLOR + profile * HS_KC_STRIDE + off as u16, (end - off) as u8, &c[off..end]));
+            }
         }
     }
     let i = new.mode(kb);
@@ -1037,7 +1120,7 @@ fn du_read(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
     for (i, e) in t.chunks(3).enumerate() {
         matrix[i] = e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16;
     }
-    let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix };
+    let mut c = KbConfig::new(vec![0; kb.glen as usize], matrix);
     c.general[..5].copy_from_slice(&[profile, l[6], l[7], l[8], l[5]]);
     let raw = kb.glen as usize - DU_LIGHT;
     c.general[raw..].copy_from_slice(&l);
@@ -1121,12 +1204,12 @@ pub fn read_config(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
         let r = d.get_feature(9, 1 + 4 * BYK_MATRIX)?;
         let mut matrix: Vec<u32> = r[1..].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         matrix.resize(MATRIX, 0);
-        return Ok(KbConfig { general: Vec::new(), matrix });
+        return Ok(KbConfig::new(Vec::new(), matrix));
     }
     let general = read(d, 0x83, kb.pro, kb.glen as usize)?;
     let m = read(d, 0x84, kb.key, MATRIX * 4)?;
     let matrix = m.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    Ok(KbConfig { general, matrix })
+    Ok(KbConfig::new(general, matrix))
 }
 
 /// Writes what changed (matrix, colour table, general block, in the drivers' order).
@@ -1141,8 +1224,13 @@ pub fn write_config(d: &Device, kb: &Kbd, new: &KbConfig, current: &KbConfig, pa
         return via_write(d, kb, v, new, current, palettes);
     }
     if let Some(h) = &kb.hs {
-        let table = hs_table(d, h, current.general.first().copied().unwrap_or(0).min(2))?;
-        for p in hs_packets(kb, h, &table, new, current, palettes) {
+        let profile = current.general.first().copied().unwrap_or(0).min(2);
+        let table = hs_table(d, h, profile)?;
+        let kcol = match kb.custom_hw() {
+            Some(_) => hs_cmds(d, 0x05, HS_KEYCOLOR + profile as u16 * HS_KC_STRIDE, 3 * HS_ENTRIES)?,
+            None => Vec::new(),
+        };
+        for p in hs_packets(kb, h, &table, &kcol, new, current, palettes) {
             hs_cmd(d, p[3], u16::from_le_bytes([p[5], p[6]]), p[4], &p[8..])?;
         }
         return Ok(());
@@ -1254,7 +1342,7 @@ fn mk_area(d: &Device, id: u8, addr: u16, n: usize) -> std::io::Result<Vec<u8>> 
 
 /// Area 0 -> the general block's lighting (one setting for every mode).
 pub fn mk_general(kb: &Kbd, a0: &[u8], a1: &[u8]) -> Vec<u8> {
-    let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix: vec![0; MATRIX] };
+    let mut c = KbConfig::new(vec![0; kb.glen as usize], vec![0; MATRIX]);
     let g = (a0[8] as usize).min(5);
     let i = (g * 3 + (a0[9 + g] as usize).min(2)).min(kb.leds.len().saturating_sub(1));
     let find = |t: &[u8], v: u8| t.iter().position(|&x| x == v).unwrap_or(t.len().saturating_sub(1)) as u8;
@@ -1302,7 +1390,7 @@ fn mk_read(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
     mk_cmd(d, 1, 0, &[], 0)?;
     let a0 = mk_area(d, 0x14, 0, MK_A0)?;
     let a1 = mk_area(d, 0x15, 0x100, MK_A1)?;
-    Ok(KbConfig { general: mk_general(kb, &a0, &a1), matrix: vec![0; MATRIX] })
+    Ok(KbConfig::new(mk_general(kb, &a0, &a1), vec![0; MATRIX]))
 }
 
 /// FUN_0043a9e4: 1, 2, area 0 with command 5, 7, 1.
@@ -1371,7 +1459,7 @@ fn mg_light(kb: &Kbd, a: &[u8]) -> (Option<usize>, Light) {
 
 /// The keyboard's settings block -> the general block (one setting for every mode).
 pub fn mg_general(kb: &Kbd, a: &[u8], profile: u8) -> Vec<u8> {
-    let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix: vec![0; MATRIX] };
+    let mut c = KbConfig::new(vec![0; kb.glen as usize], vec![0; MATRIX]);
     let (i, l) = mg_light(kb, a);
     for m in 0..kb.leds.len() {
         c.set_light(kb, m, l);
@@ -1414,7 +1502,7 @@ fn mg_read(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
     let r = (|| {
         let p = mg_cmd(d, 4, 0, &[], 0x10, true)?[0].min(3);
         let a = mg_cmd(d, 5, (p as u16) << 6, &[], MG as u8, true)?;
-        Ok(KbConfig { general: mg_general(kb, &a, p), matrix: vec![0; MATRIX] })
+        Ok(KbConfig::new(mg_general(kb, &a, p), vec![0; MATRIX]))
     })();
     mg_cmd(d, 2, 0, &[], 0, false)?;
     r
@@ -1581,7 +1669,7 @@ mod tests {
         assert!(t[..21].iter().all(|&b| b == 0));
         // RGBIndex 2,1,0: red's R byte goes to offset 2 of its triple
         assert_eq!(&t[21..24], &[0, 0, 0xff]);
-        let mut c = KbConfig { general: vec![0; 0x88], matrix: vec![0; MATRIX] };
+        let mut c = KbConfig::new(vec![0; 0x88], vec![0; MATRIX]);
         c.set_mode(&kb, 1, None);
         c.set_light(&kb, 1, Light { color: COLORS as u8, speed: 2, bright: 4 });
         assert_eq!(c.mode(&kb), 1);
@@ -1670,7 +1758,7 @@ mod tests {
         assert_eq!(kb.code(&KFunc::Key { usage: 6, mods: 1 }), u32::MAX);
         // begin: 04 sum 01 ..
         assert_eq!(hs_packet(1, 0, 0, &[])[..8], [4, 1, 0, 1, 0, 0, 0, 0]);
-        let mut current = KbConfig { general: vec![0; kb.glen as usize], matrix: vec![0; MATRIX] };
+        let mut current = KbConfig::new(vec![0; kb.glen as usize], vec![0; MATRIX]);
         current.general[0] = 1; // profile 2
         current.matrix[8] = 0x290202;
         let mut want = KbConfig::blank(&kb);
@@ -1682,7 +1770,7 @@ mod tests {
         // the keyboard's table: Esc at slot 0, where the layout numbers it 8
         let mut table = vec![0u32; HS_ENTRIES];
         table[0] = 0x290202;
-        let p = hs_packets(&kb, kb.hs.as_ref().unwrap(), &table, &new, &current, &[DEFAULT_PALETTE; 2]);
+        let p = hs_packets(&kb, kb.hs.as_ref().unwrap(), &table, &[], &new, &current, &[DEFAULT_PALETTE; 2]);
         // Esc is entry 8 of the layout and slot 0 of the keyboard, so the key table chunk
         // carries it first, not 24 bytes in
         assert_eq!(hs_slot(8), Some(0));
@@ -1712,7 +1800,7 @@ mod tests {
             byk: false, xy: false, via: None, hs: Some(Hs { stride: 0x17a }), jl: None, du: false, st: false, mk: false, mg: false };
         // what hs_read builds: the mode's RGB at general[1..4], "colourful" at general[4]
         let read = |rgb: u32, colourful: u8| {
-            let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix: vec![u32::MAX; MATRIX] };
+            let mut c = KbConfig::new(vec![0; kb.glen as usize], vec![u32::MAX; MATRIX]);
             c.general[..5].copy_from_slice(&[0, (rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, colourful]);
             c.set_mode(&kb, 1, None);
             c.set_light(&kb, 1, Light { color: 0, speed: 0, bright: 5 });
@@ -1739,6 +1827,54 @@ mod tests {
         let c = pr.adopt(&kb, read(0xffffff, 0xff));
         assert_eq!(c.light(&kb, 1).color, 0);
         assert_eq!(pr.palettes, before);
+    }
+
+    /// The key table and the colour table hold the same matrix the other way round, so a key's
+    /// colour is nowhere near its key table slot. Read off a K552 on 2026-12-03.
+    #[test]
+    fn a_key_colour_sits_across_the_table_its_key_sits_down() {
+        // the "'", 1, 2, 3, 4, 5, 6 of one row: key table slots 6 apart, colours side by side
+        for (n, slot) in [1usize, 7, 13, 19, 25, 31, 37].into_iter().enumerate() {
+            assert_eq!(hs_colour(slot), 21 + n);
+        }
+        assert_eq!((hs_colour(0), hs_colour(8), hs_colour(60)), (0, 43, 10)); // Esc, Q, F10
+        // every slot has its own place, and all of them fit the table
+        let all: std::collections::BTreeSet<usize> = (0..HS_ENTRIES).map(hs_colour).collect();
+        assert_eq!(all.len(), HS_ENTRIES);
+        assert_eq!(all.iter().next_back(), Some(&(HS_ENTRIES - 1)));
+    }
+
+    /// Only the chunks that changed are sent, over the table the keyboard answered with: the
+    /// app knows where nine in ten of those bytes belong, and a chunk carries the rest along.
+    #[test]
+    fn hs_writes_the_key_colours_of_the_per_key_mode() {
+        static LEDS: [LedOpt; 2] = [
+            LedOpt { hw: 6, name: "Normally on", speed: false, light: true, color: true, random: false, rgb: false },
+            LedOpt { hw: 20, name: "Coastal", speed: false, light: true, color: false, random: false, rgb: false },
+        ];
+        // Q: layout entry 18, key table slot 8, colour 43, bytes 129..132 of the colour table
+        static KEYS: [Key; 1] = [Key { x: 0, y: 0, w: 1, h: 1, matrix: 18, default: 0x140202 }];
+        let kb = Kbd { glen: 8 + 0x16 + 4, pro: 0, key: 0, rgb: 0, led_off: 4, psd: [0; 6], keys: &KEYS, leds: &LEDS,
+            light: &[0, 1, 2, 3, 4, 5], speed: &[5, 4, 3, 2, 1, 0], rgbi: [0, 1, 2], random: 7, photo_w: 0, photo_h: 0,
+            byk: false, xy: false, via: None, hs: Some(Hs { stride: 0x17a }), jl: None, du: false, st: false, mk: false, mg: false };
+        assert_eq!((kb.custom_hw(), hs_slot(18), hs_colour(8)), (Some(20), Some(8), 43));
+        let current = KbConfig::new(vec![0; kb.glen as usize], vec![0x140202; MATRIX]);
+        let mut want = KbConfig::blank(&kb);
+        want.colours = vec![u32::MAX; MATRIX];
+        want.colours[18] = 0x00ff00;
+        let new = merged(&kb, &current, &want);
+        assert_eq!(new.colours[18], 0x00ff00, "merged keeps the colours the window set");
+        let kcol = vec![0u8; 3 * HS_ENTRIES];
+        let p = hs_packets(&kb, kb.hs.as_ref().unwrap(), &vec![0x140202; HS_ENTRIES], &kcol, &new, &current, &[DEFAULT_PALETTE; 2]);
+        let c: Vec<_> = p.iter().filter(|q| q[3] == 6 && u16::from_le_bytes([q[5], q[6]]) >= HS_KEYCOLOR).collect();
+        assert_eq!(c.len(), 1, "one colour chunk, the one holding byte 129");
+        let off = u16::from_le_bytes([c[0][5], c[0][6]]) - HS_KEYCOLOR;
+        assert_eq!(off, 0x38 * 2, "129 falls in the third chunk");
+        assert_eq!(c[0][8 + 129 - 0x70..8 + 132 - 0x70], [0x00, 0xff, 0x00]);
+        // nothing to say when no colour was set
+        let plain = merged(&kb, &current, &KbConfig::blank(&kb));
+        let p = hs_packets(&kb, kb.hs.as_ref().unwrap(), &vec![0x140202; HS_ENTRIES], &kcol, &plain, &current, &[DEFAULT_PALETTE; 2]);
+        assert!(!p.iter().any(|q| q[3] == 6 && u16::from_le_bytes([q[5], q[6]]) >= HS_KEYCOLOR));
     }
 
     #[test]
@@ -1785,7 +1921,7 @@ mod tests {
         ];
         let kb = Kbd { glen: 0x88, pro: 0xb6, key: 0xd4, rgb: 0xb8, led_off: 4, psd: [0; 6], keys: &[], leds: &LEDS,
             light: &[0, 1, 2, 3, 4], speed: &[0, 1, 2, 3, 4], rgbi: [0, 1, 2], random: 7, photo_w: 0, photo_h: 0, byk: false, xy: false, via: None, hs: None, jl: None, du: false, st: false, mk: false, mg: false };
-        let current = KbConfig { general: (0..0x88).map(|i| i as u8).collect(), matrix: vec![7; MATRIX] };
+        let current = KbConfig::new((0..0x88).map(|i| i as u8).collect(), vec![7; MATRIX]);
         let mut want = KbConfig::blank(&kb);
         want.matrix[3] = 0x1d010000;
         want.set_mode(&kb, 1, kb.custom_index());
@@ -1832,7 +1968,7 @@ mod tests {
         mk_sum(&mut a0);
         assert_eq!(&a0[0x16..], &(0x8032u16 + 0x1f).to_le_bytes());
         let kb = crate::models::MODELS.iter().filter_map(|m| m.kb).find(|k| k.mk).unwrap();
-        let cur = KbConfig { general: mk_general(kb, &a0, &[0; 0x6a]), matrix: vec![0; MATRIX] };
+        let cur = KbConfig::new(mk_general(kb, &a0, &[0; 0x6a]), vec![0; MATRIX]);
         assert_eq!(cur.mode(kb), 9);
         assert_eq!(cur.light(kb, 9).color, COLORS as u8);
         let mut same = a0.clone();
@@ -1862,7 +1998,7 @@ mod tests {
         a[9] = 100;
         a[10] = 0; // speed 4
         a[12] = 1;
-        let cur = KbConfig { general: mg_general(kb, &a, 1), matrix: vec![0; MATRIX] };
+        let cur = KbConfig::new(mg_general(kb, &a, 1), vec![0; MATRIX]);
         assert_eq!(kb.leds[cur.mode(kb)].hw, 4);
         assert_eq!(cur.light(kb, cur.mode(kb)).color, COLORS as u8);
         assert_eq!(mg_block(kb, &cur), a);

@@ -834,10 +834,6 @@ impl State {
 
     /// The model picked in the selection dialog, kept so the dialog does not come back on
     /// every start for a usb id several products share (CompX mice, Sinowealth keyboards).
-    fn picked_file(&self) -> PathBuf {
-        self.base.join("model")
-    }
-
     fn picked(&self) -> std::collections::HashMap<(u16, u16), String> {
         crate::model::picked(&self.base)
     }
@@ -863,6 +859,15 @@ impl State {
         if self.layers.iter().any(|l| matches!(l, Layer::Dialog(Dialog::SelectDevice { .. }))) {
             return;
         }
+        // a device whose model has already been answered for contributes that one row, not the
+        // twenty-seven its usb id is shared by: otherwise two devices plugged in ask which of
+        // twenty-eight models you meant, and every keyboard row reads the same port
+        let picked = self.picked();
+        let decided = |f: &crate::device::Found| picked.get(&(f.model.vid, f.model.pid)).is_some_and(|k| k == f.model.key);
+        let list: Vec<crate::device::Found> = match list.iter().any(decided) {
+            true => list.into_iter().filter(|f| decided(f) || !picked.contains_key(&(f.model.vid, f.model.pid))).collect(),
+            false => list,
+        };
         let cur = crate::models::current();
         let sel = self
             .target
@@ -2567,11 +2572,16 @@ impl State {
                     let th = p.r.img(&thumb).h;
                     p.img(&thumb, r.x + 6, if th < 41 { r.y + (44 - th) / 2 } else { r.y + 2 });
                     p.text(r.x + 46, r.y + 6, f.model.name, &T_DLG);
-                    let same = list.windows(2).all(|w| w[0].usb == w[1].usb);
-                    let about = match (same, f.model.kb) {
-                        (false, _) => format!("USB {}  ·  {}", f.usb_name(), f.hidraw.display()),
-                        (true, Some(kb)) => format!("{}  ·  {}", f.model.key, s.s("KBD", 25).replace("%d", &kb.keys.len().to_string())),
-                        (true, None) => format!("{}  ·  {}", f.model.key, s.s("KBD", 24).replace("%d", &f.model.buttons.len().to_string())),
+                    // the model key and the size tell two candidates of one device apart, the
+                    // port tells two devices apart: a row needs whichever of those is in question
+                    let ports = list.windows(2).any(|w| w[0].usb != w[1].usb);
+                    let what = match f.model.kb {
+                        Some(kb) => s.s("KBD", 25).replace("%d", &kb.keys.len().to_string()),
+                        None => s.s("KBD", 24).replace("%d", &f.model.buttons.len().to_string()),
+                    };
+                    let about = match ports {
+                        true => format!("USB {}  ·  {}  ·  {}", f.usb_name(), f.model.key, what),
+                        false => format!("{}  ·  {}", f.model.key, what),
                     };
                     p.text(r.x + 46, r.y + 25, &about, &T_POLL);
                     if active && self.pressed(layer, r) {

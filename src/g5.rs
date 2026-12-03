@@ -116,6 +116,33 @@ pub fn psd(d: &Device) -> Option<[u8; 6]> {
 
 /// Every block the keyboard will part with, as it sends them. The layout inside is not decoded,
 /// so this is what `--kbd-dump` prints for a keyboard whose settings are known.
+/// One entry of a Matrix block as the registry writes the same key (`KFunc::decode`).
+///
+/// The block holds four bytes a key, `[kind, modifier bits, 0, usage]`, and the registry holds
+/// the same key as a little-endian u32 of `[kind, 0, modifiers, usage]`. A plain key is already
+/// the same number in both. The two that are not:
+///
+/// * a modifier pressed on its own is a bit here (`00 02 00 00` for left shift) and the usage
+///   0xe0 + that bit's place there (`06 00 00 e1`), which is what cost ten of the ninety-nine
+///   keys when the dump in issue #2 was first scored against the registry;
+/// * a media key is kind 2 with one usage byte here, kind 4 with two there;
+/// * the Fn key is kind 0x0d here and the bare 0x20 there.
+///
+/// Anything else, which is the kinds 7 and 8 that only the Fn layer uses, is left as it is and
+/// reads back as `KFunc::Raw`, since nothing here knows what it means yet.
+pub fn entry(e: &[u8]) -> u32 {
+    let [kind, mods, x, usage] = [e[0], e[1], e[2], e[3]];
+    match (kind, mods, usage) {
+        (0, 0, 0) => 0,
+        // the Fn key, which the registry holds as the bare 0x20 `KFunc::Fn`
+        (0x0d, 0, 0) => 0x20,
+        (0, m, 0) if m.count_ones() == 1 => u32::from_le_bytes([6, 0, 0, 0xe0 + m.trailing_zeros() as u8]),
+        (0, m, u) => u32::from_le_bytes([0, 0, m, u]),
+        (2, 0, u) => u32::from_le_bytes([4, 0, 0, u]),
+        _ => u32::from_le_bytes([kind, mods, x, usage]),
+    }
+}
+
 /// What the entries of a Matrix block say, four bytes each: `00 <modifier bits> 00 <usage>`.
 ///
 /// They are in the order the HidServ keyboards answer their own table in, six to a column of
@@ -124,16 +151,18 @@ pub fn psd(d: &Device) -> Option<[u8; 6]> {
 /// a keyboard nobody here has can be checked against the one the registry holds for it.
 pub fn matrix(b: &[u8]) -> String {
     use std::fmt::Write;
-    const MOD: [&str; 8] = ["LCtrl", "LShift", "LAlt", "LGUI", "RCtrl", "RShift", "RAlt", "RGUI"];
     let mut o = String::from("  the same block as keys, six to a column of the matrix:\n");
     for (i, e) in b.chunks(4).enumerate() {
-        let name = match (e[1], e[3]) {
-            (0, 0) => "-".to_string(),
-            (0, u) => crate::device::usage_key(u),
-            (m, _) if m.count_ones() == 1 => MOD[m.trailing_zeros() as usize].to_string(),
-            (m, _) => format!("mods {m:#04x}"),
+        let name = match crate::kbd::KFunc::decode(entry(e)) {
+            crate::kbd::KFunc::Disabled => "-".to_string(),
+            crate::kbd::KFunc::Key { usage, mods: 0 } => crate::device::usage_key(usage),
+            crate::kbd::KFunc::Key { usage, mods } => format!("{mods:#04x}+{}", crate::device::usage_key(usage)),
+            crate::kbd::KFunc::Mouse(n) => format!("Mouse{n}"),
+            crate::kbd::KFunc::Media(u) => crate::kbd::MEDIA.iter().find(|m| m.0 == u).map_or_else(|| format!("Media {u:#x}"), |m| m.1.into()),
+            crate::kbd::KFunc::Fn => "Fn".into(),
+            crate::kbd::KFunc::Raw(c) => format!("raw {c:08x}"),
         };
-        let _ = write!(o, "{}{i:>4} {name:<8}", if i % 6 == 0 { "\n   " } else { "" });
+        let _ = write!(o, "{}{i:>4} {name:<10}", if i % 6 == 0 { "\n   " } else { "" });
     }
     o.push('\n');
     o
@@ -221,6 +250,26 @@ mod tests {
     }
 
     /// A block longer than one payload goes in several packets, numbered as the driver does.
+    /// Entries of the three kinds that are not already the number the registry holds, taken
+    /// from the K686-PRO-SE blocks in issue #2.
+    #[test]
+    fn an_entry_reads_as_the_registry_writes_the_same_key() {
+        use crate::kbd::KFunc;
+        for (raw, want) in [
+            (*b"\x00\x00\x00\x29", KFunc::Key { usage: 0x29, mods: 0 }),   // Esc, already the same
+            (*b"\x00\x02\x00\x00", KFunc::Key { usage: 0xe1, mods: 0 }),   // left shift, a bit here
+            (*b"\x00\x08\x00\x00", KFunc::Key { usage: 0xe3, mods: 0 }),   // left GUI
+            (*b"\x00\x40\x00\x00", KFunc::Key { usage: 0xe6, mods: 0 }),   // right alt
+            (*b"\x02\x00\x00\xcd", KFunc::Media(0xcd)),                 // play / pause
+            (*b"\x0d\x00\x00\x00", KFunc::Fn),
+            (*b"\x00\x00\x00\x00", KFunc::Disabled),
+        ] {
+            assert_eq!(KFunc::decode(entry(&raw)), want, "{raw:02x?}");
+        }
+        // a kind nothing here understands is left alone rather than guessed at
+        assert!(matches!(KFunc::decode(entry(b"\x08\x03\x01\x00")), KFunc::Raw(_)));
+    }
+
     /// The K686-PRO-SE blocks a reporter pasted in issue #2, which is the only sight of this
     /// protocol's key table there has been.
     #[test]
@@ -235,7 +284,7 @@ mod tests {
         let row: Vec<&str> = o.lines().filter(|l| l.starts_with("   ")).collect();
         assert_eq!(row.len(), 3, "eighteen entries, six to a line");
         for (n, want) in [(0, ["Escape", "Backtick", "Tab", "CapsLock", "LShift", "LCtrl"]),
-                          (1, ["F1", "1", "Q", "A", "Z", "LGUI"]),
+                          (1, ["F1", "1", "Q", "A", "Z", "LGui"]),
                           (2, ["F2", "2", "W", "S", "X", "LAlt"])] {
             for k in want {
                 assert!(row[n].contains(k), "line {n} ({}) is missing {k}", row[n]);

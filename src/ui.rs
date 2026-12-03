@@ -1960,8 +1960,8 @@ impl State {
         };
         // the keyboards with a mode that lights every key on its own are painted here, the photo
         // and its key rectangles being the only place the app has to point at one key
-        let paint = kb.custom_index().is_some() && self.kpaint;
-        if kb.custom_index().is_some() {
+        let paint = kb.paints_keys() && self.kpaint;
+        if kb.paints_keys() {
             for (j, lbl) in [s.s("KBD", 20), s.s("KBD", 21)].into_iter().enumerate() {
                 let st = TextStyle::new(11.0, Weight::Regular, rgb(0xdcdcdc));
                 let r = Rect::new(104 + 84 * j as i32, 204, 80, 18);
@@ -2091,9 +2091,11 @@ impl State {
         if l.hw == 0 {
             p.text(110, y0 + 10, &s.s("General", 88), &T_LLABEL);
         } else if Some(l.hw) == kb.custom_hw() {
-            // one line ran into the brightness column on its right
+            // one line ran into the brightness column on its right. Only the keyboards whose
+            // colour table is decoded are told where to edit it; the rest are told what the
+            // mode does, which is all that is true of them
             let mut y = y0 + 10;
-            for line in p.wrap_words(&s.s("KBD", 15), &T_LLABEL, 350) {
+            for line in p.wrap_words(&s.s("KBD", if kb.paints_keys() { 15 } else { 27 }), &T_LLABEL, 350) {
                 p.text(110, y, &line, &T_LLABEL);
                 y += 18;
             }

@@ -81,6 +81,21 @@ Nothing tells apart the duilib / xyui / MosArt / libdc / CDrvBY24G mice or the
 HidServ / Jieli keyboards, so those always list every candidate. The selection
 window takes typing to narrow a list that long (41 keyboards answer to
 258a:010c) and remembers the pick.
+Some protocols answer the colour the device is lit in rather than the slot
+the window offers, and a slot is what the window has to show. The HidServ and
+duilib keyboards do (`kbd::reported_rgb`), so a read reconciles the two
+(`KbProfile::adopt`): the slot already in use when it holds that colour, else
+any slot that does, else the slot in use, which takes it. Reading it as slot 0
+showed red whatever the keyboard was lit in and threw away the slot the user
+had picked. The shade box next to the slots is drawn from the slot's own hue
+for the same reason; it used to be a fixed red image.
+A HidServ keyboard answers its whole key table, but the entries are not in the
+order the layout numbers its keys in (`Kbd::keys_unmapped`): a K552 answers Esc
+at entry 0 where the layout puts it at 8, F1 at 6 where the layout puts it at
+16, and every default of the layout is somewhere in the table but not where it
+says. So the table is left exactly as the keyboard holds it, only the lighting
+is written, and `--device-dump` prints the table so the layouts can be numbered
+against it.
 Two keyboard firmwares share that password and that registry entry but not the
 cable protocol: `CDev916KB` keeps the interface with the 0x408-byte feature
 report 6 (`src/kbd.rs`) and `CDevG5KB`, the `KB.ini Fw=24` builds, the one with
@@ -101,6 +116,10 @@ usage page of the interface. `--diagnose` prints the candidates left, what the
 device reported, and every interface of the vendor with what it declares,
 the ids no entry claims included: a 2.4 GHz dongle or a Bluetooth link gives
 the same keyboard an id of its own and speaks its own protocol.
+Plugging or unplugging one of several devices asks which one to configure
+instead of jumping to whatever appeared; with a single device there is nothing
+to ask. `--screenshot --scene live` renders the window over whatever is plugged
+in, which is what the other scenes (fixed, factory defaults) cannot show.
 The udev rule lists every supported PID (04d9 alone would match unrelated
 Holtek devices). CLI: `--list-models`, `--model KEY`, `--usb PORT`.
 

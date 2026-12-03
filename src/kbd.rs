@@ -229,6 +229,21 @@ impl Kbd {
         self.via.is_some() || self.hs.is_some() || self.du
     }
 
+    /// The keyboard's key table can be read and written, but this layout's `Key::matrix` is not
+    /// an index into it, so neither may be done.
+    ///
+    /// A HidServ keyboard answers its whole 0x7e-entry table (`hs_read`) and every default of
+    /// the registry's layout is somewhere in it, but not where the layout says: the entries the
+    /// generator numbered are a different permutation of the same table (a K552 answers Esc at
+    /// entry 0 where the layout puts it at 8, F1 at 6 where the layout puts it at 16). Reading
+    /// it as if the two agreed marked every key as changed, and an Apply would have written a
+    /// remapped key into another key's entry. Until the generator is corrected against the
+    /// packages, the key table is left exactly as the keyboard holds it and only the lighting
+    /// is written.
+    pub fn keys_unmapped(&self) -> bool {
+        self.hs.is_some()
+    }
+
     /// The colours of mode `l` can be changed (xyui: fixed colours, except one RGB colour).
     pub fn colour_picker(&self, l: &LedOpt) -> bool {
         !self.mk && !self.mg && (!self.xy || (l.hw == 4 && l.rgb))
@@ -558,8 +573,46 @@ pub fn same_settings(kb: &Kbd, a: &KbConfig, b: &KbConfig) -> bool {
     a.matrix == b.matrix && a.mode(kb) == b.mode(kb) && (0..kb.leds.len()).all(|i| a.light(kb, i) == b.light(kb, i))
 }
 
+/// How many of the key table entries the keyboard reports are the ones this layout has at
+/// factory defaults, out of the entries the layout can be compared on.
+///
+/// The HidServ keyboards answer nothing that names them (`device_id`), and two dozen products
+/// share 0c45:5004, so the keyboard came up as whichever entry the registry lists first. But
+/// each layout has its own default key table, and the keyboard reports the table it is holding
+/// (`hs_read`), so the layouts can be scored against it: the one it matches is the keyboard, as
+/// long as its keys have not been remapped. A key the registry cannot express (`u32::MAX`) and
+/// an entry the keyboard leaves empty are not counted.
+pub fn layout_score(kb: &Kbd, matrix: &[u32]) -> (usize, usize) {
+    let (mut hit, mut of) = (0usize, 0usize);
+    for k in kb.keys {
+        let Some(&v) = matrix.get(k.matrix as usize) else { continue };
+        if k.default == u32::MAX {
+            continue;
+        }
+        of += 1;
+        hit += (v == k.default) as usize;
+    }
+    (hit, of)
+}
+
+/// The colour the keyboard reports for the mode it is in, when its protocol answers one.
+/// HidServ and duilib keyboards give back the mode's RGB (`hs_read` / `du_read` keep it in
+/// `general[1..4]`, the "colourful" flag in `general[4]`); the others answer an index, a hue,
+/// or nothing at all.
+pub fn reported_rgb(kb: &Kbd, c: &KbConfig) -> Option<u32> {
+    if kb.hs.is_none() && !kb.du {
+        return None;
+    }
+    // a mode cycling through the spectrum has no one colour to show
+    if c.general.get(4).copied().unwrap_or(0) != 0 {
+        return None;
+    }
+    let g = c.general.get(1..4)?;
+    Some((g[0] as u32) << 16 | (g[1] as u32) << 8 | g[2] as u32)
+}
+
 /// What the app keeps per keyboard (models/<key>/Keyboard.ini): the blocks, plus the
-/// colour palettes, which the firmware never gives back.
+/// colour palettes, which most firmwares never give back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KbProfile {
     pub cfg: KbConfig,
@@ -569,6 +622,32 @@ pub struct KbProfile {
 impl KbProfile {
     pub fn blank(kb: &Kbd) -> KbProfile {
         KbProfile { cfg: KbConfig::blank(kb), palettes: vec![kb.default_palette(); kb.leds.len()] }
+    }
+
+    /// Takes the keyboard's own reading of its lighting. The protocols that answer a colour
+    /// answer an RGB, not one of the seven slots the window offers, so the slot has to be
+    /// recovered: the one already in use when it holds that colour, else any slot that does,
+    /// else the one in use, which takes it. Without this every read put the window back on
+    /// slot 0 and it showed red whatever colour the keyboard was lit in.
+    pub fn adopt(&mut self, kb: &Kbd, mut c: KbConfig) -> KbConfig {
+        let Some(rgb) = reported_rgb(kb, &c) else { return c };
+        let i = c.mode(kb);
+        let was = self.cfg.light(kb, i).color as usize;
+        let Some(pal) = self.palettes.get_mut(i) else { return c };
+        let slot = if pal.get(was) == Some(&rgb) {
+            was
+        } else if let Some(j) = pal.iter().position(|&x| x == rgb) {
+            j
+        } else {
+            // the keyboard is in a colour this palette does not hold: the slot in use takes it
+            // (slot 0 when the mode was on "colourful", which is not a slot)
+            let j = if was < COLORS { was } else { 0 };
+            pal[j] = rgb;
+            j
+        };
+        let l = c.light(kb, i);
+        c.set_light(kb, i, Light { color: slot as u8, ..l });
+        c
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -819,21 +898,14 @@ pub fn hs_packet(cmd: u8, off: u16, len: u8, data: &[u8]) -> [u8; 64] {
 /// Light block offsets (FUN_004190b0, FUN_0041e010, FUN_00420290).
 const HS_LIGHT: u16 = 0x2a;
 
-fn hs_read(d: &Device, kb: &Kbd, h: &Hs) -> std::io::Result<KbConfig> {
+fn hs_read(d: &Device, kb: &Kbd, _h: &Hs) -> std::io::Result<KbConfig> {
     let cfg = hs_cmd(d, 0x03, 0, 0x2c, &[])?;
     let profile = cfg.get(8 + 0x0a).copied().unwrap_or(0).min(2);
     let l = hs_cmd(d, 0x05, profile as u16 * HS_LIGHT, HS_LIGHT as u8, &[])?;
-    let size = HS_ENTRIES * 3;
-    let mut t = Vec::with_capacity(size);
-    while t.len() < size {
-        let n = (size - t.len()).min(0x38);
-        let r = hs_cmd(d, 0x07, profile as u16 * h.stride + t.len() as u16, n as u8, &[])?;
-        t.extend_from_slice(r.get(8..8 + n).ok_or_else(|| std::io::Error::other("short answer"))?);
-    }
-    let mut matrix = vec![0u32; MATRIX];
-    for (i, e) in t.chunks(3).enumerate() {
-        matrix[i] = e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16;
-    }
+    // the table is read by `hs_table` for --device-dump, but not put in the matrix:
+    // its entries are not the ones the layout numbers (`keys_unmapped`), so every key came out
+    // marked as changed and a write would have landed on the wrong key
+    let matrix = vec![u32::MAX; MATRIX];
     let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix };
     let b = &l[8..];
     c.general[..5].copy_from_slice(&[profile, b[5], b[6], b[7], b[4]]);
@@ -846,8 +918,55 @@ fn hs_read(d: &Device, kb: &Kbd, h: &Hs) -> std::io::Result<KbConfig> {
     Ok(c)
 }
 
-/// The writes of an Apply, inside 01 / 02 as the driver does: changed key table chunks (08),
-/// then the active mode's lighting bytes (06).
+/// What `--device-dump` prints for a keyboard: the lighting as the app reads it, and, for a
+/// HidServ keyboard, the key table exactly as the keyboard holds it, which is the thing the
+/// layouts have to be numbered against (`keys_unmapped`).
+pub fn dump(d: &Device, kb: &Kbd, c: &KbConfig) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let m = crate::models::current();
+    let _ = writeln!(o, "{} ({}, rev {:04x})  device {}", m.name, m.key, d.found.bcd, d.path.display());
+    let i = c.mode(kb);
+    let l = c.light(kb, i);
+    let name = kb.leds.get(i).map_or("?", |o| o.name);
+    let _ = writeln!(o, "lighting: mode {i} ({name}) colour {} brightness {} speed {}", l.color, l.bright, l.speed);
+    if let Some(rgb) = reported_rgb(kb, c) {
+        let _ = writeln!(o, "the keyboard reports colour #{rgb:06x}");
+    }
+    let _ = writeln!(o, "general: {}", c.general.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+    if let Some(h) = &kb.hs {
+        let profile = c.general.first().copied().unwrap_or(0);
+        match hs_table(d, h, profile) {
+            Ok(t) => {
+                let _ = writeln!(o, "key table of profile {profile}, {} entries as the keyboard orders them:", t.len());
+                for (i, e) in t.iter().enumerate() {
+                    let _ = write!(o, "{}{e:06x}", if i % 12 == 0 { "\n  " } else { " " });
+                }
+                let _ = writeln!(o);
+            }
+            Err(e) => {
+                let _ = writeln!(o, "key table: {e}");
+            }
+        }
+    }
+    o
+}
+
+/// The key table exactly as the keyboard holds it, which is not the order the layout numbers
+/// its keys in (`keys_unmapped`). `--device-dump` prints it, so the two can be compared.
+pub fn hs_table(d: &Device, h: &Hs, profile: u8) -> std::io::Result<Vec<u32>> {
+    let size = HS_ENTRIES * 3;
+    let mut t = Vec::with_capacity(size);
+    while t.len() < size {
+        let n = (size - t.len()).min(0x38);
+        let r = hs_cmd(d, 0x07, profile as u16 * h.stride + t.len() as u16, n as u8, &[])?;
+        t.extend_from_slice(r.get(8..8 + n).ok_or_else(|| std::io::Error::other("short answer"))?);
+    }
+    Ok(t.chunks(3).map(|e| e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16).collect())
+}
+
+/// The writes of an Apply, inside 01 / 02 as the driver does: the active mode's lighting bytes
+/// (06). The key table is left as the keyboard holds it (`keys_unmapped`).
 pub fn hs_packets(kb: &Kbd, h: &Hs, new: &KbConfig, current: &KbConfig, palettes: &[[u32; COLORS]]) -> Vec<[u8; 64]> {
     let profile = current.general.first().copied().unwrap_or(0).min(2) as u16;
     let mut out = vec![hs_packet(0x01, 0, 0, &[])];
@@ -855,14 +974,8 @@ pub fn hs_packets(kb: &Kbd, h: &Hs, new: &KbConfig, current: &KbConfig, palettes
         let v = if c.matrix[i] == u32::MAX { current.matrix[i] } else { c.matrix[i] };
         [v as u8, (v >> 8) as u8, (v >> 16) as u8]
     };
-    let t: Vec<u8> = (0..HS_ENTRIES).flat_map(|i| entry(new, i)).collect();
-    let old: Vec<u8> = (0..HS_ENTRIES).flat_map(|i| entry(current, i)).collect();
-    for off in (0..t.len()).step_by(0x38) {
-        let end = (off + 0x38).min(t.len());
-        if t[off..end] != old[off..end] {
-            out.push(hs_packet(0x08, profile * h.stride + off as u16, (end - off) as u8, &t[off..end]));
-        }
-    }
+    // the key table is left alone: `keys_unmapped` says why
+    let _ = (h, entry);
     let i = new.mode(kb);
     if let Some(m) = kb.leds.get(i) {
         let l = new.light(kb, i);
@@ -1538,16 +1651,60 @@ mod tests {
         want.set_light(&kb, 1, Light { color: 2, speed: 0, bright: 5 });
         let new = merged(&kb, &current, &want);
         let p = hs_packets(&kb, kb.hs.as_ref().unwrap(), &new, &current, &[DEFAULT_PALETTE; 2]);
-        assert_eq!(p.len(), 5);
-        // key table chunk 0 of profile 2 at 0x17a, Esc (entry 8) disabled
-        assert_eq!((p[1][3], p[1][4], u16::from_le_bytes([p[1][5], p[1][6]])), (8, 0x38, 0x17a));
-        assert_eq!(p[1][8 + 24..8 + 27], [0, 0, 0]);
+        // begin, the mode, its colour, end: no key table packet (08), because this layout's
+        // entry numbers are not the keyboard's (`keys_unmapped`)
+        assert!(kb.keys_unmapped());
+        assert_eq!(p.len(), 4);
+        assert!(p.iter().all(|q| q[3] != 8), "the key table must not be written");
         // mode 6, brightness 5, speed byte 5, then colour 0 (single) + RGB at 0x2a + 4
-        assert_eq!(p[2][3..11], [6, 3, 0x2a, 0, 0, 6, 5, 5]);
-        assert_eq!(p[3][3..13], [6, 4, 0x2e, 0, 0, 0, 0, 0xff, 0, 0]);
-        assert_eq!(p[4][3], 2);
-        let sum: u32 = p[2][3..].iter().map(|&b| b as u32).sum();
-        assert_eq!(u16::from_le_bytes([p[2][1], p[2][2]]), sum as u16);
+        assert_eq!(p[1][3..11], [6, 3, 0x2a, 0, 0, 6, 5, 5]);
+        assert_eq!(p[2][3..13], [6, 4, 0x2e, 0, 0, 0, 0, 0xff, 0, 0]);
+        assert_eq!(p[3][3], 2);
+        let sum: u32 = p[1][3..].iter().map(|&b| b as u32).sum();
+        assert_eq!(u16::from_le_bytes([p[1][1], p[1][2]]), sum as u16);
+    }
+
+    /// A HidServ keyboard answers the colour it is lit in, not the palette slot the window
+    /// offers, so the slot has to be recovered from it. Reading it as slot 0 showed red whatever
+    /// the keyboard was in, and threw away the slot the user had picked.
+    #[test]
+    fn the_colour_the_keyboard_reports_picks_the_palette_slot() {
+        static LEDS: [LedOpt; 2] = [
+            LedOpt { hw: 1, name: "Static", speed: false, light: true, color: true, random: false, rgb: false },
+            LedOpt { hw: 6, name: "On", speed: true, light: true, color: true, random: true, rgb: false },
+        ];
+        let kb = Kbd { glen: 8 + 0x16 + 4, pro: 0, key: 0, rgb: 0, led_off: 4, psd: [0; 6], keys: &[], leds: &LEDS,
+            light: &[0, 1, 2, 3, 4, 5], speed: &[5, 4, 3, 2, 1, 0], rgbi: [0, 1, 2], random: 7, photo_w: 0, photo_h: 0,
+            byk: false, xy: false, via: None, hs: Some(Hs { stride: 0x17a }), jl: None, du: false, st: false, mk: false, mg: false };
+        // what hs_read builds: the mode's RGB at general[1..4], "colourful" at general[4]
+        let read = |rgb: u32, colourful: u8| {
+            let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix: vec![u32::MAX; MATRIX] };
+            c.general[..5].copy_from_slice(&[0, (rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, colourful]);
+            c.set_mode(&kb, 1, None);
+            c.set_light(&kb, 1, Light { color: 0, speed: 0, bright: 5 });
+            c
+        };
+        let mut pr = KbProfile::blank(&kb);
+        assert_eq!(reported_rgb(&kb, &read(0x0000ff, 0)), Some(0x0000ff));
+        // blue is slot 1 of the default palette: the window follows the keyboard there
+        let c = pr.adopt(&kb, read(0x0000ff, 0));
+        assert_eq!(c.light(&kb, 1).color, 1);
+        assert_eq!(pr.palettes[1], kb.default_palette(), "a colour the palette holds does not change it");
+        // a colour no slot holds goes into the slot in use, which is the one just adopted
+        pr.cfg = c;
+        let c = pr.adopt(&kb, read(0x123456, 0));
+        assert_eq!(c.light(&kb, 1).color, 1);
+        assert_eq!(pr.palettes[1][1], 0x123456);
+        // the slot the user had keeps its number when the keyboard still reports its colour
+        pr.cfg = c;
+        let c = pr.adopt(&kb, read(0x123456, 0));
+        assert_eq!(c.light(&kb, 1).color, 1);
+        // a mode cycling through the spectrum has no one colour, so nothing is adopted
+        assert_eq!(reported_rgb(&kb, &read(0xffffff, 0xff)), None);
+        let before = pr.palettes.clone();
+        let c = pr.adopt(&kb, read(0xffffff, 0xff));
+        assert_eq!(c.light(&kb, 1).color, 0);
+        assert_eq!(pr.palettes, before);
     }
 
     #[test]

@@ -305,6 +305,22 @@ impl P<'_> {
     fn text_al(&mut self, r: Rect, s: &str, st: &TextStyle, a: Align) {
         self.cv.text_in(&self.r.fonts, r, s, st, a, 0);
     }
+    /// The saturation / value square of one hue. The original drew a fixed red image here, and
+    /// with the slot free to hold any colour that square told the user the colour was red
+    /// whatever the device was lit in, and lied about what dragging in it would give.
+    fn picker(&mut self, r: Rect, base: u32) {
+        let (r0, g0, b0) = hue_of(base);
+        for yy in 0..r.h {
+            let v = yy as f32 / (r.h - 1).max(1) as f32;
+            for xx in 0..r.w {
+                let u = xx as f32 / (r.w - 1).max(1) as f32;
+                let mix = |c: f32| ((255.0 + (c - 255.0) * u) * (1.0 - v)).round() as u32;
+                self.cv.blend(r.x + xx, r.y + yy, rgb(mix(r0) << 16 | mix(g0) << 8 | mix(b0)), 1.0);
+            }
+        }
+        self.cv.frame(r, 1, rgb(0x555555));
+    }
+
     fn fill(&mut self, r: Rect, c: Rgba) {
         self.cv.fill(r, c);
     }
@@ -671,6 +687,11 @@ impl State {
             let read = |d: &Device| held.clone().map_or_else(|| crate::kbd::read_config(d, kb), Ok);
             match Device::open(&f).and_then(|d| read(&d).map(|c| (d, c))) {
                 Ok((d, c)) => {
+                    // the keyboard answers a colour, not a palette slot: recover the slot
+                    let c = match &mut self.kprof {
+                        Some(p) => p.adopt(kb, c),
+                        None => c,
+                    };
                     if let Some(p) = &mut self.kprof {
                         p.cfg = c.clone();
                     }
@@ -711,9 +732,10 @@ impl State {
         self.hotplug = Some(Hotplug { last: Instant::now(), seen: plug_sig(&found), none: found.is_empty(), offline: false, applied });
     }
 
-    /// Every second: a newly plugged device becomes the one being configured, an
-    /// unplugged one hands over to what is left (or the fallback screen), and a
-    /// re-enumerated one (Apply from the background mode) is read again.
+    /// Every second: plugging or unplugging one of several devices asks which to configure,
+    /// a single one is attached without asking, an unplugged one hands over to what is left
+    /// (or the fallback screen), and a re-enumerated one (Apply from the background mode) is
+    /// read again.
     fn poll_hotplug(&mut self) {
         use crate::device::*;
         let Some(h) = &mut self.hotplug else { return };
@@ -742,7 +764,19 @@ impl State {
             return;
         }
         let open = self.device.as_ref().map(|(d, _)| d.path.clone()).or_else(|| self.kdev.as_ref().map(|(d, _)| d.path.clone()));
-        if let Some(f) = found.iter().find(|f| !old.iter().any(|(u, _)| *u == f.usb_name())) {
+        let fresh = found.iter().find(|f| !old.iter().any(|(u, _)| *u == f.usb_name()));
+        // more than one device is left and what is plugged in changed: which one to configure
+        // is the user's to say. The app used to jump to whatever had just appeared, and an
+        // unplugged one handed over without a word
+        if !reread && ports(&found) > 1 {
+            let keep = fresh.or_else(|| self.target.as_ref().and_then(|t| found.iter().find(|f| &f.usb_name() == t)));
+            if let Some(f) = keep {
+                self.target = Some(f.usb_name());
+            }
+            self.open_selector(found);
+            return;
+        }
+        if let Some(f) = fresh {
             self.target = Some(f.usb_name());
         } else if let Some(t) = &self.target {
             if !found.iter().any(|f| &f.usb_name() == t) {
@@ -940,6 +974,11 @@ impl State {
             self.busy = None;
             match r {
                 Ok((d, c)) => {
+                    let kb = crate::models::current().kb;
+                    let c = match (&mut self.kprof, kb) {
+                        (Some(p), Some(kb)) => p.adopt(kb, c),
+                        _ => c,
+                    };
                     if let Some(p) = &mut self.kprof {
                         p.cfg = c.clone();
                         let _ = p.save(&self.dir.join("Keyboard.ini"));
@@ -1257,16 +1296,17 @@ impl State {
         };
         let mut switch = ports > 1;
         if switch {
-            let st = TextStyle::new(11.0, Weight::Regular, rgb(0xb4b4b4));
-            let label = format!("⇄  {}", s.s("General", 100));
+            // the empty strip left of the minimise and close buttons: under the product name,
+            // where this label sat before, it covered the skin's own lettering and read as part
+            // of it, and the arrow it carried has no glyph in these fonts and came out a box
+            let st = TextStyle::new(11.0, Weight::Regular, rgb(0xdcdcdc));
+            let label = s.s("General", 100);
             let w = p.width(&label, &st) as i32;
-            let chip = Rect::new(733 - w - 12, 100, w + 12, 16);
+            let chip = Rect::new(712 - w - 16, 33, w + 16, 16);
             let hot = chip.contains(self.inp.mouse) && self.top() == 0;
-            p.fill(chip, rgb(if hot { 0x8c0000 } else { 0x1c1c1c }));
-            p.cv.frame(chip, 1, rgb(if hot { 0xc80000 } else { 0x555555 }));
+            p.fill(chip, rgb(if hot { 0x8c0000 } else { 0x242424 }));
+            p.cv.frame(chip, 1, rgb(if hot { 0xff4d5a } else { 0x6e6e6e }));
             p.text_in(chip, &label, &st);
-            // the label is a button of its own: it hangs below the product name, so a click on
-            // its lower edge fell outside the name and did nothing (issue #2)
             switch = self.clicked(0, chip);
         }
         if self.top() == 0 && (switch || self.clicked(0, name_r)) {
@@ -1741,7 +1781,7 @@ impl State {
                     self.p().lights[mode].color = *c;
                 }
             }
-            p.img("picker", PICKER.x, PICKER.y);
+            p.picker(PICKER, self.profiles[self.cur].lights[mode].color);
             if self.pressed(0, PICKER) {
                 self.drag = Some((DRAG_PICKER, 0));
             }
@@ -1839,14 +1879,15 @@ impl State {
         for (i, k) in kb.keys.iter().enumerate() {
             let r = Rect::new(ox + k.x as i32, oy + k.y as i32, k.w as i32, k.h as i32);
             let code = self.kcode(i);
-            if k.default != u32::MAX && code != k.default {
+            // an unset entry is one the app leaves as the keyboard has it, which is not a change
+            if k.default != u32::MAX && code != u32::MAX && code != k.default {
                 p.fill(r, Rgba(230, 0, 18, 110));
             }
             if self.hover(0, r) || menu_key == Some(i) {
                 p.cv.frame(r, 1, WHITE);
                 hot = Some(i);
             }
-            if self.pressed(0, r) {
+            if self.pressed(0, r) && !kb.keys_unmapped() {
                 let items = self.key_menu(s, i);
                 let h = MENU_ITEM_H * items.len() as i32;
                 let x = (r.x + r.w / 2).min(WIN_W - MENU_W - 4);
@@ -1855,6 +1896,9 @@ impl State {
             }
         }
         let line = match hot {
+            // the layout's entries are not the keyboard's (`keys_unmapped`): say so rather than
+            // offer a remap that would land on another key
+            _ if kb.keys_unmapped() => s.s("KBD", 19),
             Some(i) => {
                 let k = &kb.keys[i];
                 let now = kfunc_label(s, kb, self.kcode(i));
@@ -1942,7 +1986,7 @@ impl State {
             if (nl.color as usize) < COLORS && kb.colour_picker(l) {
                 let slot = nl.color as usize;
                 let pk = Rect::new(330, y0 + 14, PICKER.w, PICKER.h);
-                p.img("picker", pk.x, pk.y);
+                p.picker(pk, pal[slot]);
                 if self.pressed(0, pk) {
                     self.drag = Some((DRAG_PICKER, 1));
                 }
@@ -2967,6 +3011,19 @@ impl State {
                 self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Button(4), items, x: 334, y: 281, open: Some(8), armed: true }));
             }
             "perm" => self.layers.push(Layer::Dialog(Dialog::Permission)),
+            // what the live window shows with whatever is plugged in right now, which no other
+            // scene can show: the device switcher, the names the devices answered with
+            "live" | "live_light" => {
+                let found = crate::device::scan();
+                if let Some(f) = found.first() {
+                    self.choose(f);
+                }
+                self.enable_hotplug();
+                self.attach_device();
+                if name == "live_light" {
+                    self.tab = 1;
+                }
+            }
             "nodevice" => {
                 // hot-plug window with nothing plugged (the scan is not repeated for a still)
                 self.hotplug = Some(Hotplug { last: Instant::now(), seen: Vec::new(), none: true, offline: false, applied: None });
@@ -3145,6 +3202,15 @@ fn draw_menu_panel(p: &mut P, x: i32, y: i32, items: &[MenuItem], hot: Option<us
 
 /// Small value read-out shown while hovering/dragging a slider (port addition).
 /// What `poll_hotplug` compares: every plugged supported device by port and node.
+/// How many USB ports the plugged devices sit on, which is how many devices there are: one id
+/// can be served by dozens of registry entries, and `found` carries one of each.
+fn ports(found: &[crate::device::Found]) -> usize {
+    let mut p: Vec<&str> = found.iter().map(|f| f.usb.to_str().unwrap_or_default()).collect();
+    p.sort_unstable();
+    p.dedup();
+    p.len()
+}
+
 fn plug_sig(found: &[crate::device::Found]) -> Vec<(String, PathBuf)> {
     let mut v: Vec<(String, PathBuf)> = found.iter().map(|f| (f.usb_name(), f.hidraw.clone())).collect();
     v.dedup();

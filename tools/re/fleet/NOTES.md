@@ -315,6 +315,16 @@ dongle); `fleet/gen_wl_ids.py` reads it out of every keyboard package into `src/
     (KUMARA ELITE's mode 4 is "Neon stream", attr 3: its build not decompiled). Combo byte (attr
     0x100) sent 0, direction 0. 2.4G ids not registered (wired pid only).
 
+- **The entry numbers are not the device's** (dragonize `Kbd::keys_unmapped`). Read off a real
+  K552 (0c45:5004 rev 0108, 2026-12-03): the keyboard answers its 0x7e entries with Esc at 0,
+  "`" at 1, Tab 2, Caps 3, F1 **6**, "1" 7, Q 8; gen_hidserv numbered the same keys 8, 9, 10,
+  11, 16, 17, 18. All 97 defaults of the generated layout are somewhere in the table (plus 15
+  the layout has no key for: the ISO 0x64, the numpad, four media usages), so it is the same
+  table in another order, not another keyboard. `dev = (m - 8) / 8 * 6 + (m - 8) % 8` matches
+  58 of 86 and collides on the 9 keys the layout puts in row 6, so the permutation is not that
+  formula either. Until the generator is corrected against the packages, dragonize reads the
+  table only for `--device-dump` and writes the lighting alone.
+
 ## Shinetek (SOUI) keyboards K513 / K512 / K515 (advinst.x/cab, `gen_shinetek.py`, Kbd.st)
 - K513RGB.exe decompiled (ghidra/out/shinetek-k513.c, objdump in the scratchpad for the asm).
   HidD_SetFeature report 7, 8 bytes = the xyui keyboards' commands: f7 light (FUN_00420520),

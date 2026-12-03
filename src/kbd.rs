@@ -971,7 +971,14 @@ fn hs_read(d: &Device, kb: &Kbd, h: &Hs) -> std::io::Result<KbConfig> {
         c.set_mode(kb, i, None);
         let colour = if b[4] == 1 && kb.leds[i].random { COLORS as u8 } else { 0 };
         let find = |t: &[u8], v: u8| t.iter().position(|&x| x == v).unwrap_or(0) as u8;
-        c.set_light(kb, i, Light { color: colour, speed: find(kb.speed, b[2]), bright: find(kb.light, b[1]) });
+        let l = Light { color: colour, speed: find(kb.speed, b[2]), bright: find(kb.light, b[1]) };
+        // the keyboard answers for the mode it is in and for no other, so every other mode would
+        // read back as brightness 0, and picking one would write that 0 and put the lights out.
+        // The brightness the keyboard is showing is the only one there is to carry over.
+        for j in 0..kb.leds.len() {
+            c.set_light(kb, j, Light { color: 0, ..l });
+        }
+        c.set_light(kb, i, l);
     }
     Ok(c)
 }
@@ -1128,7 +1135,13 @@ fn du_read(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
         c.set_mode(kb, i, None);
         let colour = if l[5] != 0 && kb.leds[i].random { COLORS as u8 } else { 0 };
         let find = |t: &[u8], v: u8| t.iter().position(|&x| x == v).unwrap_or(0) as u8;
-        c.set_light(kb, i, Light { color: colour, speed: find(kb.speed, 4u8.wrapping_sub(l[3])), bright: find(kb.light, l[2]) });
+        let lt = Light { color: colour, speed: find(kb.speed, 4u8.wrapping_sub(l[3])), bright: find(kb.light, l[2]) };
+        // as in `hs_read`: this keyboard answers for the mode it is in and no other, so the rest
+        // would read as brightness 0 and picking one would write that 0 out to the lights
+        for j in 0..kb.leds.len() {
+            c.set_light(kb, j, Light { color: 0, ..lt });
+        }
+        c.set_light(kb, i, lt);
     }
     Ok(c)
 }
@@ -1737,6 +1750,34 @@ mod tests {
         assert_eq!(hue_sat(0xff0000), [0, 255]);
         assert_eq!(hue_sat(0x0000ff), [170, 255]);
         assert_eq!((via_level(4), via_index(255), via_index(via_level(2))), (255, 4, 2));
+    }
+
+    /// A keyboard that answers for the mode it is in and no other: every other mode has to come
+    /// back carrying the brightness it is showing, or picking one writes a 0 and puts it out.
+    #[test]
+    fn the_brightness_a_keyboard_shows_is_the_one_every_mode_reads_back() {
+        static LEDS: [LedOpt; 3] = [
+            LedOpt { hw: 1, name: "Stream", speed: true, light: true, color: false, random: false, rgb: false },
+            LedOpt { hw: 6, name: "No trace", speed: true, light: true, color: false, random: false, rgb: false },
+            LedOpt { hw: 20, name: "Coastal", speed: true, light: true, color: false, random: false, rgb: false },
+        ];
+        static NOKEYS: [Key; 0] = [];
+        let kb = Kbd { glen: 8 + 0x16 + 2 * LEDS.len() as u16, pro: 0, key: 0, rgb: 0, led_off: 4, psd: [0; 6],
+            keys: &NOKEYS, leds: &LEDS, light: &[0, 1, 2, 3, 4, 5], speed: &[5, 4, 3, 2, 1, 0], rgbi: [0, 1, 2],
+            random: 7, photo_w: 0, photo_h: 0, byk: false, xy: false, via: None, hs: Some(Hs { stride: 0x17a }),
+            jl: None, du: false, st: false, mk: false, mg: false };
+        // what the keyboard answers: mode 1, brightness 5, speed 3 (raw), which is the K552's
+        let mut c = KbConfig::new(vec![0; kb.glen as usize], vec![u32::MAX; MATRIX]);
+        let find = |t: &[u8], v: u8| t.iter().position(|&x| x == v).unwrap_or(0) as u8;
+        let l = Light { color: 0, speed: find(kb.speed, 3), bright: find(kb.light, 5) };
+        for j in 0..kb.leds.len() {
+            c.set_light(&kb, j, Light { color: 0, ..l });
+        }
+        c.set_light(&kb, 0, l);
+        for i in 0..kb.leds.len() {
+            assert_eq!(c.light(&kb, i).bright, 5, "mode {i} reads back dark");
+            assert_eq!(c.light(&kb, i).speed, l.speed, "mode {i} lost the speed");
+        }
     }
 
     #[test]

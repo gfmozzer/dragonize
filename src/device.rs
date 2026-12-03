@@ -143,7 +143,27 @@ pub fn usage_key(u: u8) -> String {
                     return n.into();
                 }
             }
-            format!("0x{u:02X}")
+            // the rest of a full keyboard, which the mice never named because they have no
+            // such keys: a key table printed with 0x39 in it says nothing to a reporter
+            match u {
+                0x39 => "CapsLock".into(),
+                0x46 => "PrintScreen".into(),
+                0x47 => "ScrollLock".into(),
+                0x48 => "Pause".into(),
+                0x49 => "Insert".into(),
+                0x53 => "NumLock".into(),
+                0x54..=0x57 => ["Num/", "Num*", "Num-", "Num+"][(u - 0x54) as usize].into(),
+                0x58 => "NumEnter".into(),
+                0x59..=0x61 => format!("Num{}", u - 0x59 + 1),
+                0x62 => "Num0".into(),
+                0x63 => "Num.".into(),
+                0x64 => "IntlBackslash".into(),
+                0x65 => "Menu".into(),
+                0x87 => "IntlRo".into(),
+                0x88 => "Kana".into(),
+                0x89 => "IntlYen".into(),
+                _ => format!("0x{u:02X}"),
+            }
         }
     }
 }
@@ -800,18 +820,29 @@ pub fn scan() -> Vec<Found> {
 /// already in use (its entry for the current model first), the only one plugged, or the model
 /// picked last time if it is still the only entry carrying that key. None of those and the
 /// selection window asks, which is what one USB id serving several products needs.
-pub fn pick<'a>(found: &'a [Found], target: Option<&str>, cur: &models::Model, picked: Option<&str>) -> Option<&'a Found> {
+/// Which of the plugged devices the window is to work on.
+///
+/// `picked` is what the user chose before, by USB id, because one id is served by dozens of
+/// registry entries and a mouse and a keyboard plugged together have their own answers: one key
+/// for both of them had each device's choice undo the other's.
+pub fn pick<'a>(
+    found: &'a [Found],
+    target: Option<&str>,
+    cur: &models::Model,
+    picked: &std::collections::HashMap<(u16, u16), String>,
+) -> Option<&'a Found> {
+    let chosen = |f: &Found| picked.get(&(f.model.vid, f.model.pid)).is_some_and(|k| k == f.model.key);
     if let Some(t) = target {
         let on = || found.iter().filter(|f| f.usb_name() == t);
-        if let Some(f) = on().find(|f| std::ptr::eq(f.model, cur)).or_else(|| on().next()) {
+        // the model in hand, else the one chosen for that id, else the first entry answering it
+        if let Some(f) = on().find(|f| std::ptr::eq(f.model, cur)).or_else(|| on().find(|f| chosen(f))).or_else(|| on().next()) {
             return Some(f);
         }
     }
     if found.len() == 1 {
         return found.first();
     }
-    let key = picked?.trim();
-    let mut on = found.iter().filter(|f| f.model.key == key);
+    let mut on = found.iter().filter(|f| chosen(f));
     let first = on.next()?;
     on.next().is_none().then_some(first)
 }
@@ -842,9 +873,20 @@ impl Device {
     /// while the keyboard it was meant for was on its dongle (issue #2).
     pub fn open_where(usb: Option<&str>, want: impl Fn(&Found) -> bool) -> std::io::Result<Device> {
         let all = scan();
+        // one id is served by dozens of entries: among those a port answers with, take the one
+        // the user chose in the window, so the command line reports the same model it does
+        let picked = crate::model::picked(&crate::model::config_dir());
+        let chosen = |f: &Found| picked.get(&(f.model.vid, f.model.pid)).is_some_and(|k| k == f.model.key);
         let f = match usb {
-            Some(u) => all.iter().find(|f| f.usb_name() == u),
-            None => all.iter().find(|f| want(f)).or_else(|| all.first()),
+            Some(u) => {
+                let on = || all.iter().filter(|f| f.usb_name() == u);
+                on().find(|f| chosen(f) && want(f)).or_else(|| on().find(|f| want(f))).or_else(|| on().next())
+            }
+            None => all
+                .iter()
+                .find(|f| chosen(f) && want(f))
+                .or_else(|| all.iter().find(|f| want(f)))
+                .or_else(|| all.first()),
         };
         Self::open(f.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "mouse not connected"))?)
     }
@@ -1612,16 +1654,27 @@ mod tests {
             bcd: 0,
             model,
         };
+        let chose = |k: &str| {
+            let e = m(k);
+            std::collections::HashMap::from([((e.vid, e.pid), k.to_string())])
+        };
+        let none = std::collections::HashMap::new();
         // 3554:f55e lists 24 CompX mice: without a hint the selection window has to ask
         let found = vec![f(m("m814w-wl")), f(m("m916-pro-1k")), f(m("m913-wl"))];
         let cur = m("m912-rgb");
-        assert!(pick(&found, None, cur, None).is_none());
+        assert!(pick(&found, None, cur, &none).is_none());
         // the one picked last time wins, and an unknown or absent key still asks
-        assert_eq!(pick(&found, None, cur, Some("m916-pro-1k\n")).map(|g| g.model.key), Some("m916-pro-1k"));
-        assert!(pick(&found, None, cur, Some("m998-std-1k")).is_none());
+        assert_eq!(pick(&found, None, cur, &chose("m916-pro-1k")).map(|g| g.model.key), Some("m916-pro-1k"));
+        assert!(pick(&found, None, cur, &chose("m998-std-1k")).is_none());
         // the port already in use wins over it, with the current model's entry first
-        assert_eq!(pick(&found, Some("3-2"), m("m913-wl"), Some("m814w-wl")).map(|g| g.model.key), Some("m913-wl"));
+        assert_eq!(pick(&found, Some("3-2"), m("m913-wl"), &chose("m814w-wl")).map(|g| g.model.key), Some("m913-wl"));
+        // a model the user did choose beats the first entry answering that id
+        assert_eq!(pick(&found, Some("3-2"), cur, &chose("m913-wl")).map(|g| g.model.key), Some("m913-wl"));
+        assert_eq!(pick(&found, Some("3-2"), cur, &none).map(|g| g.model.key), Some("m814w-wl"));
+        // the choice made for a keyboard says nothing about the mouse plugged beside it
+        let two = vec![f(m("m814w-wl")), f(m("m916-pro-1k"))];
+        assert!(pick(&two, None, cur, &chose("k552-rgb-1")).is_none());
         // one device plugged needs no hint at all
-        assert_eq!(pick(&found[..1], None, cur, None).map(|g| g.model.key), Some("m814w-wl"));
+        assert_eq!(pick(&found[..1], None, cur, &none).map(|g| g.model.key), Some("m814w-wl"));
     }
 }

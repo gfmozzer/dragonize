@@ -116,6 +116,29 @@ pub fn psd(d: &Device) -> Option<[u8; 6]> {
 
 /// Every block the keyboard will part with, as it sends them. The layout inside is not decoded,
 /// so this is what `--kbd-dump` prints for a keyboard whose settings are known.
+/// What the entries of a Matrix block say, four bytes each: `00 <modifier bits> 00 <usage>`.
+///
+/// They are in the order the HidServ keyboards answer their own table in, six to a column of
+/// the matrix (`kbd::hs_slot`), which a K686-PRO-SE's blocks confirm: Esc 0, "`" 1, Tab 2, Caps
+/// 3, LShift 4, LCtrl 5, F1 6, "1" 7, Q 8, A 9, Z 10, LGUI 11, F2 12. Printed so the layout of
+/// a keyboard nobody here has can be checked against the one the registry holds for it.
+pub fn matrix(b: &[u8]) -> String {
+    use std::fmt::Write;
+    const MOD: [&str; 8] = ["LCtrl", "LShift", "LAlt", "LGUI", "RCtrl", "RShift", "RAlt", "RGUI"];
+    let mut o = String::from("  the same block as keys, six to a column of the matrix:\n");
+    for (i, e) in b.chunks(4).enumerate() {
+        let name = match (e[1], e[3]) {
+            (0, 0) => "-".to_string(),
+            (0, u) => crate::device::usage_key(u),
+            (m, _) if m.count_ones() == 1 => MOD[m.trailing_zeros() as usize].to_string(),
+            (m, _) => format!("mods {m:#04x}"),
+        };
+        let _ = write!(o, "{}{i:>4} {name:<8}", if i % 6 == 0 { "\n   " } else { "" });
+    }
+    o.push('\n');
+    o
+}
+
 pub fn dump(d: &Device) -> String {
     use std::fmt::Write;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
@@ -142,7 +165,13 @@ pub fn dump(d: &Device) -> String {
         (Cmd::Matrix, 1, 0x200),
     ] {
         let _ = match read_block(d, id, c, arg, n) {
-            Ok(b) => writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b)),
+            Ok(b) => {
+                let _ = writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b));
+                if matches!(c, Cmd::Matrix) && arg == 0 {
+                    let _ = write!(o, "{}", matrix(&b));
+                }
+                Ok(())
+            }
             Err(e) => writeln!(o, "{c:?}[{arg}]: {e}"),
         };
     }
@@ -192,6 +221,28 @@ mod tests {
     }
 
     /// A block longer than one payload goes in several packets, numbered as the driver does.
+    /// The K686-PRO-SE blocks a reporter pasted in issue #2, which is the only sight of this
+    /// protocol's key table there has been.
+    #[test]
+    fn a_matrix_block_reads_as_keys_six_to_a_column() {
+        let b: Vec<u8> = "00 00 00 29 00 00 00 35 00 00 00 2b 00 00 00 39 00 02 00 00 00 01 00 00 \
+                          00 00 00 3a 00 00 00 1e 00 00 00 14 00 00 00 04 00 00 00 1d 00 08 00 00 \
+                          00 00 00 3b 00 00 00 1f 00 00 00 1a 00 00 00 16 00 00 00 1b 00 04 00 00"
+            .split_whitespace()
+            .map(|h| u8::from_str_radix(h, 16).expect("hex"))
+            .collect();
+        let o = matrix(&b);
+        let row: Vec<&str> = o.lines().filter(|l| l.starts_with("   ")).collect();
+        assert_eq!(row.len(), 3, "eighteen entries, six to a line");
+        for (n, want) in [(0, ["Escape", "Backtick", "Tab", "CapsLock", "LShift", "LCtrl"]),
+                          (1, ["F1", "1", "Q", "A", "Z", "LGUI"]),
+                          (2, ["F2", "2", "W", "S", "X", "LAlt"])] {
+            for k in want {
+                assert!(row[n].contains(k), "line {n} ({}) is missing {k}", row[n]);
+            }
+        }
+    }
+
     #[test]
     fn a_long_block_is_split_in_packets() {
         assert_eq!(0x200usize.div_ceil(CHUNK), 1);

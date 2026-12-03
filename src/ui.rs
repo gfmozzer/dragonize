@@ -675,8 +675,8 @@ impl State {
         let found = scan();
         // one USB device may be listed once per candidate model (HidServ keyboards): the
         // current model's entry first
-        let picked = std::fs::read_to_string(self.picked_file()).ok();
-        let pick = crate::device::pick(&found, self.target.as_deref(), crate::models::current(), picked.as_deref());
+        let picked = self.picked();
+        let pick = crate::device::pick(&found, self.target.as_deref(), crate::models::current(), &picked);
         let Some(f) = pick.cloned() else {
             if found.len() > 1 {
                 self.open_selector(found);
@@ -738,6 +738,33 @@ impl State {
         self.hotplug = Some(Hotplug { last: Instant::now(), seen: plug_sig(&found), none: found.is_empty(), offline: false, applied });
     }
 
+    /// What the window is working on and what it is asking, in one line, for --watch-devices.
+    pub fn devices_line(&self) -> String {
+        let found = crate::device::scan();
+        let asking = self.layers.iter().any(|l| matches!(l, Layer::Dialog(Dialog::SelectDevice { .. })));
+        let mut ports: Vec<String> = found.iter().map(|f| f.usb_name()).collect();
+        ports.sort();
+        ports.dedup();
+        let on = match (&self.device, &self.kdev) {
+            (Some((d, _)), _) | (_, Some((d, _))) => format!("{} on {}", crate::models::current().name, d.path.display()),
+            _ => "nothing open".to_string(),
+        };
+        format!(
+            "plugged {:<12} working on {:<34}{}",
+            ports.join(","),
+            on,
+            if asking { "asking which device" } else { "" }
+        )
+    }
+
+    /// `poll_hotplug` without its once-a-second gate, for --watch-devices.
+    pub fn poll_hotplug_now(&mut self) {
+        if let Some(h) = &mut self.hotplug {
+            h.last = Instant::now() - std::time::Duration::from_secs(2);
+        }
+        self.poll_hotplug();
+    }
+
     /// Every second: plugging or unplugging one of several devices asks which to configure,
     /// a single one is attached without asking, an unplugged one hands over to what is left
     /// (or the fallback screen), and a re-enumerated one (Apply from the background mode) is
@@ -771,11 +798,15 @@ impl State {
         }
         let open = self.device.as_ref().map(|(d, _)| d.path.clone()).or_else(|| self.kdev.as_ref().map(|(d, _)| d.path.clone()));
         let fresh = found.iter().find(|f| !old.iter().any(|(u, _)| *u == f.usb_name()));
-        // more than one device is left and what is plugged in changed: which one to configure
-        // is the user's to say. The app used to jump to whatever had just appeared, and an
-        // unplugged one handed over without a word
-        if !reread && ports(&found) > 1 {
-            let keep = fresh.or_else(|| self.target.as_ref().and_then(|t| found.iter().find(|f| &f.usb_name() == t)));
+        let gone = self.target.as_ref().is_some_and(|t| !found.iter().any(|f| &f.usb_name() == t));
+        // one arrived, or the one being configured left, and there is more than one to choose
+        // from: which to work on is the user's to say. The app used to jump to whatever had
+        // appeared, and an unplugged one handed over without a word. A device that comes and
+        // goes while neither of those holds changes nothing, so it asks nothing
+        if !reread && ports(&found) > 1 && (fresh.is_some() || gone) {
+            // the one in hand stays selected, so taking the dialog's answer keeps it: the
+            // question is whether to switch, and the safe answer is no
+            let keep = self.target.as_ref().and_then(|t| found.iter().find(|f| &f.usb_name() == t)).or(fresh);
             if let Some(f) = keep {
                 self.target = Some(f.usb_name());
             }
@@ -807,6 +838,14 @@ impl State {
         self.base.join("model")
     }
 
+    fn picked(&self) -> std::collections::HashMap<(u16, u16), String> {
+        crate::model::picked(&self.base)
+    }
+
+    fn remember(&self, m: &crate::models::Model) {
+        crate::model::remember(&self.base, m);
+    }
+
 
     /// Picks the mouse to configure (before `attach_device`).
     /// The USB port the window is to work on, as --usb names it.
@@ -816,8 +855,7 @@ impl State {
 
     pub fn choose(&mut self, f: &crate::device::Found) {
         self.target = Some(f.usb_name());
-        let _ = std::fs::create_dir_all(&self.base);
-        let _ = std::fs::write(self.picked_file(), f.model.key);
+        self.remember(f.model);
         self.set_model(f.model);
     }
 
@@ -1738,7 +1776,7 @@ impl State {
             // zone lighting (RDCfg variant 4 / the 2850): not decoded, the device keeps its setting
             p.fill(Rect::ltrb(100, 236, 699, 479), rgb(0x272727));
             let mut y = 330;
-            for line in p.wrap(&s.s("General", 99), &T_INFO, 520) {
+            for line in p.wrap_words(&s.s("General", 99), &T_INFO, 520) {
                 p.text_in(Rect::new(100, y, 599, 16), &line, &T_INFO);
                 y += 20;
             }
@@ -2048,7 +2086,12 @@ impl State {
         if l.hw == 0 {
             p.text(110, y0 + 10, &s.s("General", 88), &T_LLABEL);
         } else if Some(l.hw) == kb.custom_hw() {
-            p.text(110, y0 + 10, &s.s("KBD", 15), &T_LLABEL);
+            // one line ran into the brightness column on its right
+            let mut y = y0 + 10;
+            for line in p.wrap_words(&s.s("KBD", 15), &T_LLABEL, 350) {
+                p.text(110, y, &line, &T_LLABEL);
+                y += 18;
+            }
         }
         if l.color {
             p.text(110, y0 + 8, &s.s("General", 23), &T_LLABEL);
@@ -2129,7 +2172,14 @@ impl State {
         let c = Rect::new(72, 0, 676, 0);
         for (k, y) in [(37, 227), (38, 250), (39, 274), (40, 358), (41, 384)] {
             let m = crate::models::current();
-            let t = if m.is_m801() { s.s("General", k) } else { s.s("General", k).replace("M801-RGB", m.name) };
+            let mut t = if m.is_m801() { s.s("General", k) } else { s.s("General", k).replace("M801-RGB", m.name) };
+            // the skin was written for one mouse at one version: this port has neither
+            if k == 37 {
+                t = t.replace("V1.0.0", concat!("v", env!("CARGO_PKG_VERSION")));
+            }
+            if k == 38 && m.kb.is_some() {
+                t = s.s("KBD", 26);
+            }
             p.text_in(Rect::new(c.x, y, c.w, 16), &t, &T_INFO);
         }
         // tribute to the author of the Linux port (addition)
@@ -2263,7 +2313,12 @@ impl State {
             ),
             Dialog::Notice(_) => (s.s("WARNING", 1), false),
             Dialog::Permission => (s.s("WARNING", 1), true),
-            Dialog::SelectDevice { .. } => (s.s("General", 97), true),
+            Dialog::SelectDevice { list, .. } => {
+                // every row the same port: one device that dozens of entries answer for, so the
+                // question is which of them it is, not which device to work on
+                let one = list.windows(2).all(|w| w[0].usb == w[1].usb);
+                (s.s(if one { "KBD" } else { "General" }, if one { 23 } else { 97 }), true)
+            }
         };
         p.text_in(title_r, &title, &T_DLG_TITLE);
         let keys: Vec<KeyEv> = if active { self.inp.keys.clone() } else { Vec::new() };
@@ -2278,7 +2333,7 @@ impl State {
         match d {
             Dialog::AssignKey { key, .. } | Dialog::Combo { key, .. } => {
                 let msg = if combo { s.s("SINGLEKEY", 4) } else { s.s("SINGLEKEY", 1) };
-                for (i, line) in p.wrap(&msg, &T_DLG, 380).iter().enumerate() {
+                for (i, line) in p.wrap_words(&msg, &T_DLG, 380).iter().enumerate() {
                     p.text(204, 251 + 17 * i as i32, line, &T_DLG);
                 }
                 p.img("dlg_edit_red", 238, 310);
@@ -2383,7 +2438,7 @@ impl State {
                 };
                 let mut y = 260;
                 for para in msg.split('\n') {
-                    for line in p.wrap(para, &T_DLG, 380) {
+                    for line in p.wrap_words(para, &T_DLG, 380) {
                         p.text_in(Rect::new(DLG.x, y, DLG.w, 17), &line, &T_DLG);
                         y += 20;
                     }
@@ -2396,7 +2451,7 @@ impl State {
             }
             Dialog::Permission => {
                 let mut y = 250;
-                for line in p.wrap(&s.s("WARNING", 15), &T_DLG, 400) {
+                for line in p.wrap_words(&s.s("WARNING", 15), &T_DLG, 400) {
                     p.text_in(Rect::new(DLG.x, y, DLG.w, 17), &line, &T_DLG);
                     y += 20;
                 }
@@ -2512,7 +2567,13 @@ impl State {
                     let th = p.r.img(&thumb).h;
                     p.img(&thumb, r.x + 6, if th < 41 { r.y + (44 - th) / 2 } else { r.y + 2 });
                     p.text(r.x + 46, r.y + 6, f.model.name, &T_DLG);
-                    p.text(r.x + 46, r.y + 25, &format!("USB {}  ·  {}", f.usb_name(), f.hidraw.display()), &T_POLL);
+                    let same = list.windows(2).all(|w| w[0].usb == w[1].usb);
+                    let about = match (same, f.model.kb) {
+                        (false, _) => format!("USB {}  ·  {}", f.usb_name(), f.hidraw.display()),
+                        (true, Some(kb)) => format!("{}  ·  {}", f.model.key, s.s("KBD", 25).replace("%d", &kb.keys.len().to_string())),
+                        (true, None) => format!("{}  ·  {}", f.model.key, s.s("KBD", 24).replace("%d", &f.model.buttons.len().to_string())),
+                    };
+                    p.text(r.x + 46, r.y + 25, &about, &T_POLL);
                     if active && self.pressed(layer, r) {
                         if *sel == i && self.inp.double {
                             ok = true;
@@ -2527,7 +2588,7 @@ impl State {
             }
             Dialog::Notice(msg) => {
                 let mut y = 270;
-                for line in p.wrap(msg, &T_DLG, 380) {
+                for line in p.wrap_words(msg, &T_DLG, 380) {
                     p.text_in(Rect::new(DLG.x, y, DLG.w, 17), &line, &T_DLG);
                     y += 20;
                 }

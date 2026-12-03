@@ -240,6 +240,7 @@ fn main() {
         .arg(clap::Arg::new("device-apply").long("device-apply").action(clap::ArgAction::SetTrue).help("Run the Apply button's device path (write, reconnect, reopen) with the saved profiles, after --scene if one is given, and exit"))
         .arg(clap::Arg::new("dongle-dump").long("dongle-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a device on its 2.4 GHz dongle answers with (their layout is not decoded yet)"))
         .arg(clap::Arg::new("kbd-dump").long("kbd-dump").action(clap::ArgAction::SetTrue).help("Print the blocks a CDevG5KB keyboard answers with on the cable (their layout is not decoded yet)"))
+        .arg(clap::Arg::new("watch-devices").long("watch-devices").action(clap::ArgAction::SetTrue).help("Print what the window would do each time a device is plugged or unplugged, and exit on Ctrl-C"))
         .arg(clap::Arg::new("diagnose").long("diagnose").action(clap::ArgAction::SetTrue).help("Report why the mouse can or cannot be used on this machine"))
         .arg(clap::Arg::new("install-udev-rule").long("install-udev-rule").action(clap::ArgAction::SetTrue).help("Grant the logged-in user access to the mouse (asks for the admin password once)"))
         .arg(clap::Arg::new("no-device").long("no-device").action(clap::ArgAction::SetTrue).help("Do not talk to the mouse (edit saved profiles only)"))
@@ -336,7 +337,15 @@ fn main() {
             Ok(d) => match d.found.dongle() {
                 Some(kind) => print!("{}", dg::dump(&d, kind)),
                 None => {
-                    eprintln!("{} is on the cable, not on a dongle", d.found.model.name);
+                    // a wireless-only mouse whose dongle answers another protocol was told it
+                    // was on a cable, which it has none of (issue #9)
+                    eprintln!(
+                        "{} does not answer the 2.4 GHz dongle protocol on {} (no 0xff02 interface \
+                         carrying twenty-byte reports). On a cable that is expected; on a dongle it \
+                         means this one speaks something else, and --device-dump is the flag to try.",
+                        d.found.model.name,
+                        d.path.display()
+                    );
                     std::process::exit(1);
                 }
             },
@@ -468,6 +477,31 @@ fn main() {
     let fonts = load_fonts(args.get_flag("bundled-fonts"));
     let res = Res::new(fonts, lang);
     let dir = args.get_one::<String>("config-dir").map(PathBuf::from).unwrap_or_else(model::config_dir);
+
+    if args.get_flag("watch-devices") {
+        // the window's own hotplug step, once a second, saying what it decided: the way to see
+        // unplugging and replugging without a window to watch
+        let mut state = State::new(dir, lang);
+        if let Some(u) = args.get_one::<String>("usb") {
+            state.aim(u);
+        }
+        state.attach_device();
+        state.enable_hotplug();
+        println!("{}", state.devices_line());
+        let start = std::time::Instant::now();
+        let mut was = String::new();
+        loop {
+            state.poll_hotplug_now();
+            let now = state.devices_line();
+            if now != was {
+                use std::io::Write;
+                println!("{:7.1}s  {now}", start.elapsed().as_secs_f32());
+                let _ = std::io::stdout().flush();
+                was = now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
 
     if let Some(out) = args.get_one::<String>("screenshot") {
         // scenes start from factory defaults so they compare against the original's captures

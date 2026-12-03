@@ -86,17 +86,49 @@ fn packet(id: u8, cmd: u8, arg: u8, packets: u8, index: u8, data: &[u8]) -> Vec<
 
 /// Reads `n` bytes of a block: one packet out per 512 bytes, each followed by the answer to the
 /// same feature report (AccessData with the direction the driver calls 2).
+/// Whether an answer's header is the one this request asked for, rather than the one still
+/// sitting in the keyboard's buffer from the request before it.
+///
+/// The answer repeats the header it was asked with, and the command byte may or may not keep
+/// the 0x80 that marks a read, so both are accepted.
+fn echoes(r: &[u8], cmd: u8, arg: u8, index: u8) -> bool {
+    r.len() > HEAD && (r[1] == cmd || r[1] == cmd & 0x7f) && r[2] == arg && r[5] == index
+}
+
 pub fn read(d: &Device, id: u8, cmd: u8, arg: u8, n: usize) -> std::io::Result<Vec<u8>> {
+    Ok(read_seen(d, id, cmd, arg, n)?.0)
+}
+
+/// `read`, also saying what each answer's header was and whether it was the right one.
+///
+/// The keyboard answers a feature request by leaving the answer in the report for the next
+/// get, and it is not always ready twenty milliseconds later. Asking again rather than taking
+/// whatever is there is what stops one block's answer being read as the next block's: in the
+/// dump of issue #2 the password's answer came back as both the Led and the Game block.
+///
+/// If no answer ever echoes the request, the last one is used anyway, so a keyboard that does
+/// not repeat its header reads exactly as it did before.
+pub fn read_seen(d: &Device, id: u8, cmd: u8, arg: u8, n: usize) -> std::io::Result<(Vec<u8>, Vec<(Vec<u8>, bool)>)> {
     let packets = n.div_ceil(CHUNK).max(1) as u8;
     let mut out = Vec::with_capacity(n);
+    let mut heads = Vec::new();
     for index in 0..packets {
         let len = (n - out.len()).min(CHUNK);
         d.set_feature(&packet(id, cmd, arg, packets, index, &vec![0u8; len]), PACKET)?;
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let r = d.get_feature(id, PACKET)?;
+        let mut r = Vec::new();
+        let mut ok = false;
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            r = d.get_feature(id, PACKET)?;
+            ok = echoes(&r, cmd, arg, index);
+            if ok {
+                break;
+            }
+        }
+        heads.push((r[..HEAD.min(r.len())].to_vec(), ok));
         out.extend_from_slice(&r[HEAD..HEAD + len]);
     }
-    Ok(out)
+    Ok((out, heads))
 }
 
 pub fn read_block(d: &Device, id: u8, c: Cmd, arg: u8, n: usize) -> std::io::Result<Vec<u8>> {
@@ -193,8 +225,15 @@ pub fn dump(d: &Device) -> String {
         (Cmd::Matrix, 0, 0x200),
         (Cmd::Matrix, 1, 0x200),
     ] {
-        let _ = match read_block(d, id, c, arg, n) {
-            Ok(b) => {
+        let _ = match read_seen(d, id, c as u8 | 0x80, arg, n) {
+            Ok((b, heads)) => {
+                // whether each answer was the one this request asked for, which is what says a
+                // block is really this block and not the previous one read twice (issue #2)
+                let h: Vec<String> = heads
+                    .iter()
+                    .map(|(head, ok)| format!("{}{}", hex(head), if *ok { "" } else { " (stale)" }))
+                    .collect();
+                let _ = writeln!(o, "{c:?}[{arg}] answered with: {}", h.join(" | "));
                 let _ = writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b));
                 if matches!(c, Cmd::Matrix) && arg == 0 {
                     let _ = write!(o, "{}", matrix(&b));
@@ -252,6 +291,36 @@ mod tests {
     /// A block longer than one payload goes in several packets, numbered as the driver does.
     /// Entries of the three kinds that are not already the number the registry holds, taken
     /// from the K686-PRO-SE blocks in issue #2.
+    /// The dump of issue #2 read the password's answer as the Led block and again as the Game
+    /// block, because whatever was in the report was taken as the answer. An answer belongs to
+    /// the request that asked for it only when it repeats that request's header.
+    #[test]
+    fn an_answer_belongs_to_the_request_that_echoes_in_it() {
+        let mut head = vec![0u8; HEAD + 4];
+        let (cmd, arg, index) = (Cmd::Led as u8 | 0x80, 0u8, 0u8);
+        head[1] = cmd;
+        head[2] = arg;
+        head[5] = index;
+        assert!(echoes(&head, cmd, arg, index));
+
+        // the keyboard may answer without the bit that marks a read
+        head[1] = cmd & 0x7f;
+        assert!(echoes(&head, cmd, arg, index));
+
+        // the password's answer, left over from the request before this one
+        let mut stale = vec![0u8; HEAD + 4];
+        stale[1] = 0x82;
+        stale[2] = 1;
+        assert!(!echoes(&stale, cmd, arg, index));
+
+        // the right command but the wrong packet of it
+        head[5] = 1;
+        assert!(!echoes(&head, cmd, arg, index));
+
+        // an answer with no room for a header at all
+        assert!(!echoes(&[0u8; 4], cmd, arg, index));
+    }
+
     #[test]
     fn an_entry_reads_as_the_registry_writes_the_same_key() {
         use crate::kbd::KFunc;

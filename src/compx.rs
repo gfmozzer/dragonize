@@ -38,6 +38,50 @@ fn packet(cmd: u8, addr: u16, data: &[u8], len: u8) -> [u8; 17] {
     p
 }
 
+/// The lengths of the two reports an exchange uses, the report id included: the one a command
+/// goes out on and the one the answer comes back on.
+///
+/// `packet` builds the longest form, six header bytes then ten of data then the check byte that
+/// closes the plain output report, and the answer is read as ten data bytes at offset six. The
+/// OemDrv mice declare these reports themselves and some declare them shorter, in which case
+/// the command stops earlier and the answer carries fewer data bytes. The M656 of issue #9
+/// declares both as fifteen bytes: no check byte on the way out, nine data bytes on the way
+/// back.
+///
+/// The plain output path is left alone, and so is any mouse whose descriptor cannot be read or
+/// declares the full length: those are the lengths every CompX mouse used before.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Sizes {
+    out: usize,
+    reply: usize,
+}
+
+impl Sizes {
+    fn of(d: &Device, feature: bool) -> Sizes {
+        if !feature {
+            return Sizes { out: 17, reply: 17 };
+        }
+        let desc = std::fs::read(d.found.hidraw_sys().join("device/report_descriptor"))
+            .ok()
+            .map(|rd| crate::hid::Desc::of(&rd));
+        let len = |id, k| desc.as_ref().and_then(|x: &crate::hid::Desc| x.len_of(id, k));
+        Sizes {
+            out: len(8, crate::hid::Kind::Feat).unwrap_or(17).clamp(7, 17),
+            reply: len(9, crate::hid::Kind::In).unwrap_or(16).clamp(7, 17),
+        }
+    }
+
+    /// Data bytes one exchange carries: whatever follows the six header bytes of the answer.
+    fn data(&self) -> usize {
+        self.reply.saturating_sub(6).min(10)
+    }
+}
+
+/// Data bytes one exchange of the mouse in hand carries.
+fn step(d: &Device) -> usize {
+    Sizes::of(d, crate::models::current().proto == crate::models::Proto::CompxFeature).data()
+}
+
 /// Sends one command and waits for the mouse's answer to it (the driver retries
 /// up to 5 times with 1 s apart).
 fn xfer(d: &Device, cmd: u8, addr: u16, data: &[u8], len: u8) -> std::io::Result<[u8; 10]> {
@@ -47,19 +91,16 @@ fn xfer(d: &Device, cmd: u8, addr: u16, data: &[u8], len: u8) -> std::io::Result
 /// `feature`: the OemDrv builds: SetFeature, answer = input report 9 [9 cmd status ..] (no check byte)
 fn xfer_via(d: &Device, feature: bool, cmd: u8, addr: u16, data: &[u8], len: u8) -> std::io::Result<[u8; 10]> {
     let p = packet(cmd, addr, data, len);
+    let z = Sizes::of(d, feature);
     for _ in 0..3 {
         if feature {
-            d.set_feature(&p, p.len())?;
+            d.set_feature(&p[..z.out], z.out)?;
         } else {
             d.write_report(&p)?;
         }
         let t = std::time::Instant::now();
-        // the answer is the id and sixteen bytes; only the plain write wants the checksum that
-        // follows them. Asking for seventeen either way threw away the whole answer of a mouse
-        // whose input report 9 is fifteen bytes long, the M656 for one (issue #9)
-        let want = if feature { 16 } else { 17 };
         while t.elapsed() < std::time::Duration::from_millis(1000) {
-            let Some(r) = d.read_report(200)?.filter(|r| r.len() >= want) else { continue };
+            let Some(r) = d.read_report(200)?.filter(|r| r.len() >= z.reply) else { continue };
             let ok = if feature {
                 r[0] == 9 && r[1] == cmd && r[2] == 0
             } else {
@@ -67,12 +108,19 @@ fn xfer_via(d: &Device, feature: bool, cmd: u8, addr: u16, data: &[u8], len: u8)
             };
             if ok {
                 let mut out = [0u8; 10];
-                out.copy_from_slice(&r[6..16]);
+                let n = z.data();
+                out[..n].copy_from_slice(&r[6..6 + n]);
                 return Ok(out);
             }
         }
     }
-    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the mouse did not answer (wireless mouse asleep or off?)"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "the mouse did not answer (wireless mouse asleep or off?); sent {} bytes, waited for {}",
+            z.out, z.reply
+        ),
+    ))
 }
 
 /// OemDrv CheckPsd (build 43d56b1f FUN_0044ff10): command 1 with a 4-byte challenge,
@@ -92,8 +140,9 @@ pub fn psd_via(d: &Device, feature: bool) -> Option<(u8, u8)> {
 
 fn read_flash(d: &Device, addr: u16, n: usize) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(n);
+    let step = step(d);
     while out.len() < n {
-        let k = (n - out.len()).min(10);
+        let k = (n - out.len()).min(step);
         let r = xfer(d, 8, addr + out.len() as u16, &[], k as u8)?;
         out.extend_from_slice(&r[..k]);
     }
@@ -101,8 +150,9 @@ fn read_flash(d: &Device, addr: u16, n: usize) -> std::io::Result<Vec<u8>> {
 }
 
 fn write_flash(d: &Device, addr: u16, data: &[u8]) -> std::io::Result<()> {
-    for (i, c) in data.chunks(10).enumerate() {
-        xfer(d, 7, addr + 10 * i as u16, c, c.len() as u8)?;
+    let step = step(d);
+    for (i, c) in data.chunks(step).enumerate() {
+        xfer(d, 7, addr + (step * i) as u16, c, c.len() as u8)?;
     }
     Ok(())
 }
@@ -340,6 +390,25 @@ pub fn decode_func(b: [u8; 4]) -> Option<Func> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The M656 of issue #9 declares both reports of the exchange as fifteen bytes, so its
+    /// command stops before the check byte and its answer carries nine data bytes, not ten.
+    /// A mouse declaring the full length, and one whose descriptor cannot be read, keep the
+    /// lengths every CompX mouse used before.
+    #[test]
+    fn the_packet_is_as_long_as_the_mouse_says_the_report_is() {
+        let m656 = Sizes { out: 15, reply: 15 };
+        assert_eq!(m656.data(), 9);
+
+        let full = Sizes { out: 17, reply: 16 };
+        assert_eq!(full.data(), 10);
+
+        // the plain output path is not sized from the descriptor at all
+        let plain = Sizes { out: 17, reply: 17 };
+        assert_eq!(plain.data(), 10);
+    }
+
     use super::*;
 
     fn model() -> &'static Model {

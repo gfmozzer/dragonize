@@ -71,7 +71,9 @@ def main():
     leds = []
     for m in re.finditer(r'^\s*(\d+)\s*=(.*)$', section(ini(pkg / 'DefaultComponent' / 'Lang0409.ini'), 'MODE'), re.M):
         n = int(m.group(1))
-        if 0 < n < 0x20 and n not in SKIP_MODES:
+        # mode 20 is the per-key one, which gen_hidserv skips: dragonize edits its colours
+        # (kbd::hs_colour, read off a K552), so it is kept here
+        if 0 < n < 0x20 and (n == 20 or n not in SKIP_MODES):
             leds.append((n, m.group(2).replace('　', ' ').strip()))
 
     rust = lambda b: 'true' if b else 'false'

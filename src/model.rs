@@ -331,6 +331,45 @@ fn write_ini(path: &Path, sections: &[(String, Vec<(String, String)>)]) -> std::
     std::fs::write(path, s)
 }
 
+/// Where the model chosen for each USB id is kept, one line of `vid:pid=key`.
+pub fn picked_file(base: &std::path::Path) -> PathBuf {
+    base.join("model")
+}
+
+/// The model the user chose for each USB id. One id is served by dozens of registry entries,
+/// and a mouse and a keyboard plugged together have their own answers: one key for both of them
+/// had each device's choice undo the other's. A file holding a bare key is what older versions
+/// wrote and still counts, for the id of the model it names.
+pub fn picked(base: &std::path::Path) -> std::collections::HashMap<(u16, u16), String> {
+    let text = std::fs::read_to_string(picked_file(base)).unwrap_or_default();
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some((id, key)) => {
+                let mut n = id.trim().split(':').map(|h| u16::from_str_radix(h, 16).ok());
+                if let (Some(Some(v)), Some(Some(p))) = (n.next(), n.next()) {
+                    out.insert((v, p), key.trim().to_string());
+                }
+            }
+            None => {
+                if let Some(m) = crate::models::MODELS.iter().find(|m| m.key == line.trim()) {
+                    out.insert((m.vid, m.pid), m.key.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn remember(base: &std::path::Path, m: &crate::models::Model) {
+    let mut all = picked(base);
+    all.insert((m.vid, m.pid), m.key.to_string());
+    let mut lines: Vec<String> = all.iter().map(|((v, p), k)| format!("{v:04x}:{p:04x}={k}")).collect();
+    lines.sort();
+    let _ = std::fs::create_dir_all(base);
+    let _ = std::fs::write(picked_file(base), lines.join("\n") + "\n");
+}
+
 pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

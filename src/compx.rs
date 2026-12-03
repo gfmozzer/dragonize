@@ -54,8 +54,12 @@ fn xfer_via(d: &Device, feature: bool, cmd: u8, addr: u16, data: &[u8], len: u8)
             d.write_report(&p)?;
         }
         let t = std::time::Instant::now();
+        // the answer is the id and sixteen bytes; only the plain write wants the checksum that
+        // follows them. Asking for seventeen either way threw away the whole answer of a mouse
+        // whose input report 9 is fifteen bytes long, the M656 for one (issue #9)
+        let want = if feature { 16 } else { 17 };
         while t.elapsed() < std::time::Duration::from_millis(1000) {
-            let Some(r) = d.read_report(200)?.filter(|r| r.len() >= 17) else { continue };
+            let Some(r) = d.read_report(200)?.filter(|r| r.len() >= want) else { continue };
             let ok = if feature {
                 r[0] == 9 && r[1] == cmd && r[2] == 0
             } else {

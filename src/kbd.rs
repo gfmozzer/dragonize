@@ -260,6 +260,13 @@ impl Kbd {
     pub fn custom_index(&self) -> Option<usize> {
         self.leds.iter().position(|l| Some(l.hw) == self.custom_hw())
     }
+
+    /// Can the colour of one key be read and written? Only the HidServ keyboards, whose table
+    /// `hs_colour` finds. The others list a mode that lights every key on its own, so
+    /// `custom_index` is Some for them too, but nothing here can edit what it shows.
+    pub fn paints_keys(&self) -> bool {
+        self.hs.is_some() && self.custom_index().is_some()
+    }
 }
 
 /// What a key does, as the firmware codes it (wire bytes [type, 0, b2, b3]).
@@ -1185,14 +1192,34 @@ pub fn du_packets(kb: &Kbd, new: &KbConfig, current: &KbConfig, palettes: &[[u32
     out
 }
 
+/// The key table of a CDevG5KB keyboard, which is the one block of that protocol whose layout
+/// is known: `Key::matrix` of this family counts in the keyboard's own slots already (0 Esc,
+/// 1 backtick, 6 F1, six to a column of the matrix), so an entry goes straight to its key.
+///
+/// The lighting is not read, because none of its bytes mean anything here yet. The settings
+/// this returns are therefore the key table and nothing else, and writing is still refused.
+fn g5_read(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
+    let id = crate::g5::of(&d.found).ok_or_else(|| std::io::Error::other("no CDevG5KB interface"))?;
+    let b = crate::g5::read_block(d, id, crate::g5::Cmd::Matrix, 0, 0x200)?;
+    let mut matrix = vec![u32::MAX; MATRIX];
+    for k in kb.keys {
+        let i = 4 * k.matrix as usize;
+        if let Some(e) = b.get(i..i + 4) {
+            matrix[k.matrix as usize] = crate::g5::entry(e);
+        }
+    }
+    Ok(KbConfig::new(vec![0; kb.glen as usize], matrix))
+}
+
 pub fn read_config(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
     if d.found.dongle().is_some() {
         return Err(std::io::Error::other(crate::device::DONGLE_NOT_DECODED));
     }
-    // a CDevG5KB keyboard answers neither the command report nor the window this reads: its
-    // settings are the blocks of g5.rs, whose layout is not decoded (issue #2)
+    // a CDevG5KB keyboard keeps its settings in the blocks of g5.rs. Only one of them is
+    // decoded, the key table, and that one is read so the layout can be checked against the
+    // keyboard by whoever has it; nothing is written back (`write_config`, issue #2)
     if d.found.g5().is_some() {
-        return Err(std::io::Error::other(crate::device::BLOCKS_NOT_DECODED));
+        return g5_read(d, kb);
     }
     if let Some(v) = &kb.via {
         return via_read(d, kb, v);

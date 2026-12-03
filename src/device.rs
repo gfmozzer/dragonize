@@ -430,8 +430,9 @@ pub fn install_udev_rule() -> Result<(), String> {
 fn device_id(f: &Found) -> String {
     let password = f.model.kb.is_some_and(|k| !k.byk && !k.xy && k.via.is_none() && k.hs.is_none() && k.jl.is_none() && !k.du && !k.mk && !k.mg);
     let compx = matches!(f.model.proto, models::Proto::Compx | models::Proto::CompxFeature);
-    // HidServ keyboards answer no name, but the key table they hold is their layout's
-    let layout = f.model.kb.is_some_and(|k| k.hs.is_some());
+    // these keyboards answer no name, or one too many models share it, but the key table they
+    // hold is their layout's: CDevG5KB keeps it in a block of its own (g5.rs, issue #2)
+    let layout = f.model.kb.is_some_and(|k| k.hs.is_some()) || f.g5().is_some();
     if !password && !compx && !layout {
         return "nothing it reports tells these apart".into();
     }
@@ -451,7 +452,11 @@ fn device_id(f: &Found) -> String {
             .collect();
         v.sort_by_key(|&(hit, of, _)| (std::cmp::Reverse(hit), of));
         let top: Vec<String> = v.iter().take(6).map(|(h, o, n)| format!("{n} {h}/{o}")).collect();
-        return format!("key table matches: {}", top.join(", "));
+        // a CDevG5KB keyboard answers a password too, which the registry names some products by
+        let pw = f.g5().and_then(|_| crate::g5::psd(&d)).map(|p| {
+            format!("password {}, ", p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "))
+        });
+        return format!("{}key table matches: {}", pw.unwrap_or_default(), top.join(", "));
     }
     if password {
         // on the dongle and on the CDevG5KB cable the password is another transport, so asking
@@ -565,10 +570,14 @@ pub fn node_id(sys: &std::path::Path) -> Option<(u16, u16)> {
     Some((it.next()?, it.next()?))
 }
 
-/// The settings of a CDevG5KB keyboard are in blocks whose layout is not decoded, on the cable
-/// as on the dongle (g5.rs, dg.rs).
+/// The settings of a CDevG5KB keyboard are in blocks of which only the key table is decoded,
+/// on the cable as on the dongle (g5.rs, dg.rs). That one is read, so the layout can be checked
+/// against the keyboard; nothing is written until someone who owns one says it reads right.
 pub const BLOCKS_NOT_DECODED: &str =
-    "the settings of this keyboard are in a layout that is not decoded yet (--kbd-dump prints the blocks as they are)";
+    "this keyboard's key table is read but not yet written back, and its lighting is in a layout \
+     that is not decoded at all. The keys the window shows are the ones the keyboard holds: if \
+     they match yours, say so on https://github.com/vitormoreiradesenvolvedor/dragonize/issues/2 \
+     and writing can be turned on. --kbd-dump prints the blocks as they are.";
 
 /// What a device on its dongle cannot do yet: the dongle keeps the settings in the layout of
 /// `CDevG5KB`, not the one `kbd.rs` reads on the cable, and that layout is not decoded.

@@ -14,7 +14,10 @@
 //!            2 DPI, 5 shortcut -> keys at 100 + 20k: count, count x (state|type, lo, hi))
 //! The old Sinowealth OemDrv builds (Lowerdev.dll, e.g. build 670711b3 FUN_00440da0 /
 //! FUN_0043f7f0) send the same packets as feature report 8 and get the answer as
-//! input report 9: 09 CMD STATUS(0 = ok) .. DATA at 6; same flash map and key codes.
+//! input report 9, laid out exactly like the question and closing with the same check byte:
+//!   09 CMD STATUS(0 = ok, 1 = refused) ADDR_HI ADDR_LO LEN DATA[n] CHK
+//! where n is whatever fits the report that mouse declares, so asking for more than n is
+//! refused rather than answered (issue #9). Same flash map and key codes.
 //! Lighting, macros and the sensor extras are left as the mouse holds them.
 
 use crate::device::{Device, DeviceConfig, DeviceProfile, MACRO_SLOT, MACRO_SLOTS};
@@ -41,15 +44,16 @@ fn packet(cmd: u8, addr: u16, data: &[u8], len: u8) -> [u8; 17] {
 /// The lengths of the two reports an exchange uses, the report id included: the one a command
 /// goes out on and the one the answer comes back on.
 ///
-/// `packet` builds the longest form, six header bytes then ten of data then the check byte that
-/// closes the plain output report, and the answer is read as ten data bytes at offset six. The
-/// OemDrv mice declare these reports themselves and some declare them shorter, in which case
-/// the command stops earlier and the answer carries fewer data bytes. The M656 of issue #9
-/// declares both as fifteen bytes: no check byte on the way out, nine data bytes on the way
-/// back.
+/// Both carry six header bytes, then the data, then the check byte, so a report of `n` bytes
+/// carries `n - 7` of data. The full-length seventeen gives the ten every CompX mouse used.
 ///
-/// The plain output path is left alone, and so is any mouse whose descriptor cannot be read or
-/// declares the full length: those are the lengths every CompX mouse used before.
+/// The OemDrv mice declare these reports themselves and some declare them shorter. The M656 of
+/// issue #9 declares both as fifteen, so it carries eight data bytes, and asking it for more
+/// than eight is refused: it answers with the second byte set to 1 instead of 0, which is what
+/// kept it looking silent.
+///
+/// The plain output path is left alone, and so is any mouse whose descriptor cannot be read:
+/// those keep the lengths every CompX mouse used before.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Sizes {
     out: usize,
@@ -66,14 +70,15 @@ impl Sizes {
             .map(|rd| crate::hid::Desc::of(&rd));
         let len = |id, k| desc.as_ref().and_then(|x: &crate::hid::Desc| x.len_of(id, k));
         Sizes {
-            out: len(8, crate::hid::Kind::Feat).unwrap_or(17).clamp(7, 17),
-            reply: len(9, crate::hid::Kind::In).unwrap_or(16).clamp(7, 17),
+            out: len(8, crate::hid::Kind::Feat).unwrap_or(17).clamp(8, 17),
+            reply: len(9, crate::hid::Kind::In).unwrap_or(17).clamp(8, 17),
         }
     }
 
-    /// Data bytes one exchange carries: whatever follows the six header bytes of the answer.
+    /// Data bytes one exchange carries: the answer without its six header bytes and its check
+    /// byte. Asking a mouse for more than this is refused rather than answered.
     fn data(&self) -> usize {
-        self.reply.saturating_sub(6).min(10)
+        self.reply.saturating_sub(7).min(10)
     }
 }
 
@@ -88,7 +93,8 @@ fn xfer(d: &Device, cmd: u8, addr: u16, data: &[u8], len: u8) -> std::io::Result
     xfer_via(d, crate::models::current().proto == crate::models::Proto::CompxFeature, cmd, addr, data, len)
 }
 
-/// `feature`: the OemDrv builds: SetFeature, answer = input report 9 [9 cmd status ..] (no check byte)
+/// `feature`: the OemDrv builds: SetFeature, answer = input report 9 [9 cmd status ..], which
+/// closes with the same check byte as the question does
 fn xfer_via(d: &Device, feature: bool, cmd: u8, addr: u16, data: &[u8], len: u8) -> std::io::Result<[u8; 10]> {
     let p = packet(cmd, addr, data, len);
     let z = Sizes::of(d, feature);
@@ -398,15 +404,37 @@ mod tests {
     /// lengths every CompX mouse used before.
     #[test]
     fn the_packet_is_as_long_as_the_mouse_says_the_report_is() {
+        // the M656 of issue #9 declares both reports as fifteen bytes: six of header, eight of
+        // data, one check byte. Asking it for nine or ten was refused, which is what kept it
+        // looking silent.
         let m656 = Sizes { out: 15, reply: 15 };
-        assert_eq!(m656.data(), 9);
+        assert_eq!(m656.data(), 8);
 
-        let full = Sizes { out: 17, reply: 16 };
+        // the full length every other CompX mouse uses, and what a mouse whose descriptor
+        // cannot be read falls back to
+        let full = Sizes { out: 17, reply: 17 };
         assert_eq!(full.data(), 10);
+    }
 
-        // the plain output path is not sized from the descriptor at all
-        let plain = Sizes { out: 17, reply: 17 };
-        assert_eq!(plain.data(), 10);
+    /// The two answers an M656 gave to `--compx-probe` (issue #9), byte for byte. Both carry
+    /// the check byte the feature path was documented as going without, both echo the address
+    /// and length asked for, and the second refuses a ten-byte read with 1 in the byte that is
+    /// 0 on the one that worked.
+    #[test]
+    fn an_m656_answers_the_way_its_reports_are_laid_out() {
+        let ok = [0x09, 0x01, 0x00, 0x00, 0x00, 0x08, 0x36, 0x79, 0xdd, 0x21, 0x03, 0x02, 0x00, 0x00, 0x91];
+        let refused = [0x09, 0x08, 0x01, 0x00, 0x00, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0x39];
+
+        for a in [&ok, &refused] {
+            assert_eq!(a[14], chk(&a[..14]), "the answer closes with its own check byte");
+        }
+        assert_eq!(ok[2], 0, "the question it understood");
+        assert_eq!(refused[2], 1, "ten data bytes asked of a report that holds eight");
+
+        // CheckPsd carries the chip ids at data 4 and 5, and they name the M656 in the registry
+        let (cid, mid) = (ok[6 + 4], ok[6 + 5]);
+        assert_eq!((cid, mid), (3, 2));
+        assert_eq!(crate::models::identify_psd(0x25a7, 0xfa68, cid, mid).map(|m| m.key), Some("m656"));
     }
 
     use super::*;

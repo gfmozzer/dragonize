@@ -89,13 +89,14 @@ any slot that does, else the slot in use, which takes it. Reading it as slot 0
 showed red whatever the keyboard was lit in and threw away the slot the user
 had picked. The shade box next to the slots is drawn from the slot's own hue
 for the same reason; it used to be a fixed red image.
-A HidServ keyboard answers its whole key table, but the entries are not in the
-order the layout numbers its keys in (`Kbd::keys_unmapped`): a K552 answers Esc
-at entry 0 where the layout puts it at 8, F1 at 6 where the layout puts it at
-16, and every default of the layout is somewhere in the table but not where it
-says. So the table is left exactly as the keyboard holds it, only the lighting
-is written, and `--device-dump` prints the table so the layouts can be numbered
-against it.
+A HidServ keyboard answers its whole key table, but not in the order the layout
+numbers its keys in (`kbd::hs_slot`): the layout counts a package table laid out
+in columns of eight, the keyboard packs the same table in columns of six with
+the two empty rows dropped, so Esc is entry 8 of the one and slot 0 of the
+other. Reading one as the other marked every key as changed and would have
+written a remapped key into another key's entry. The keys of the last two rows,
+a tenth of them, sit where the packing leaves room and are left exactly as the
+keyboard holds them (`State::kremap`).
 Two keyboard firmwares share that password and that registry entry but not the
 cable protocol: `CDev916KB` keeps the interface with the 0x408-byte feature
 report 6 (`src/kbd.rs`) and `CDevG5KB`, the `KB.ini Fw=24` builds, the one with

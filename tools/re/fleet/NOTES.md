@@ -315,15 +315,36 @@ dongle); `fleet/gen_wl_ids.py` reads it out of every keyboard package into `src/
     (KUMARA ELITE's mode 4 is "Neon stream", attr 3: its build not decompiled). Combo byte (attr
     0x100) sent 0, direction 0. 2.4G ids not registered (wired pid only).
 
-- **The entry numbers are not the device's** (dragonize `Kbd::keys_unmapped`). Read off a real
-  K552 (0c45:5004 rev 0108, 2026-12-03): the keyboard answers its 0x7e entries with Esc at 0,
-  "`" at 1, Tab 2, Caps 3, F1 **6**, "1" 7, Q 8; gen_hidserv numbered the same keys 8, 9, 10,
-  11, 16, 17, 18. All 97 defaults of the generated layout are somewhere in the table (plus 15
-  the layout has no key for: the ISO 0x64, the numpad, four media usages), so it is the same
-  table in another order, not another keyboard. `dev = (m - 8) / 8 * 6 + (m - 8) % 8` matches
-  58 of 86 and collides on the 9 keys the layout puts in row 6, so the permutation is not that
-  formula either. Until the generator is corrected against the packages, dragonize reads the
-  table only for `--device-dump` and writes the lighting alone.
+- **The entry numbers are not the device's** (dragonize `kbd::hs_slot`). The default table in a
+  package is in columns of **eight**, the last two of which are all but empty, and gen_hidserv
+  numbers the keys by their place in it eight entries in (Esc 8, F1 16). The keyboard answers
+  the same table in columns of **six**, the empty rows dropped (Esc 0, F1 6):
+
+      slot = (matrix - 8) / 8 * 6 + (matrix - 8) % 8,  for (matrix - 8) % 8 < 6
+
+  Read off the K552RGB-1 package against a real K552 (0c45:5004 rev 0108, 2026-12-03): 36 of
+  the 42 entries the package fills agree, and the 6 that do not are the row an ISO keyboard
+  shifts by its extra 0x64. The mapping is injective into 0..125 for all 29 generated layouts.
+  Rows 6 and 7 have no place in the packed table; the keyboard answers those keys from slots
+  the packing leaves free, in no order derived yet (on the K569 layout: registry columns 3, 7,
+  10 land on device column 14, columns 4, 8, 11 on 15, columns 6, 9, 12 on 16, but column 5
+  lands on 12 and column 13 on 20). Those keys are left exactly as the keyboard holds them.
+- **A package may keep only part of its table.** The K552RGB-1 exe fills 52 of 0x7e entries;
+  gen_hidserv fills the gaps from the fullest table in the cache, which needs the rest of the
+  fleet unpacked. `gen_hidserv_live.py` builds that one model's entry from Main.ini and the
+  keyboard's own table instead (`--device-dump`), which is also how its 1,1,1,1 placeholder
+  keys (the firmware matrix has a numpad, the K552 Kumara is a TKL) get dropped.
+- **InstallShield packages** (`Redragon <model>.exe`) are not Inno, 7z or NSIS: the overlay
+  after the last PE section is a list of `name\0 path\0 version\0 size\0` + raw file, holding
+  data1.hdr / data1.cab / data2.cab. Carve those three by that header and `unshield x data1.cab`
+  unpacks the payload (`tools/re/fleet/isx.py` style; innoextract, 7z and unar all refuse it).
+- **The lighting address space** (cmd 05 read / 06 write) holds, on a K552: the three profiles'
+  mode blocks at 0, 0x2a, 0x54 (`HS_LIGHT`), the key table from 0x80, and from 0x5c2 a block
+  repeating every **0x200** per profile that starts with the seven colour slots. 0x622 onwards
+  is writable storage that reads back what is written and is big enough for 0x7e colours of 3
+  bytes, which is where mode 20 ("Coastal", the per-key colour mode gen_hidserv skips) most
+  likely keeps them, but confirming the key order needs the keyboard in that mode and an eye
+  on it, so dragonize does not write there.
 
 ## Shinetek (SOUI) keyboards K513 / K512 / K515 (advinst.x/cab, `gen_shinetek.py`, Kbd.st)
 - K513RGB.exe decompiled (ghidra/out/shinetek-k513.c, objdump in the scratchpad for the asm).

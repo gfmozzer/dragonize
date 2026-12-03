@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn registry_matches_rdcfg() {
-        assert_eq!(MODELS.len(), 374);
+        assert_eq!(MODELS.len(), 375); // + KUMARA K552-RGB-1, read off the keyboard (tools/re/fleet/gen_hidserv_live.py)
         let cobra = identify(VID, 0xfc30, 0x0100).unwrap();
         assert_eq!(cobra.key, "m711");
         assert_eq!(cobra.slot_count(), 10);

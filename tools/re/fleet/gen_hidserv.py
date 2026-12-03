@@ -209,4 +209,5 @@ def main():
     print(len(res), 'HidServ keyboards', file=sys.stderr)
 
 
-main()
+if __name__ == '__main__':
+    main()

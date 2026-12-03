@@ -229,18 +229,8 @@ impl Kbd {
         self.via.is_some() || self.hs.is_some() || self.du
     }
 
-    /// The keyboard's key table can be read and written, but this layout's `Key::matrix` is not
-    /// an index into it, so neither may be done.
-    ///
-    /// A HidServ keyboard answers its whole 0x7e-entry table (`hs_read`) and every default of
-    /// the registry's layout is somewhere in it, but not where the layout says: the entries the
-    /// generator numbered are a different permutation of the same table (a K552 answers Esc at
-    /// entry 0 where the layout puts it at 8, F1 at 6 where the layout puts it at 16). Reading
-    /// it as if the two agreed marked every key as changed, and an Apply would have written a
-    /// remapped key into another key's entry. Until the generator is corrected against the
-    /// packages, the key table is left exactly as the keyboard holds it and only the lighting
-    /// is written.
-    pub fn keys_unmapped(&self) -> bool {
+    /// Does this keyboard keep its key table in an order of its own (`hs_slot`)?
+    pub fn hs_keys(&self) -> bool {
         self.hs.is_some()
     }
 
@@ -573,6 +563,23 @@ pub fn same_settings(kb: &Kbd, a: &KbConfig, b: &KbConfig) -> bool {
     a.matrix == b.matrix && a.mode(kb) == b.mode(kb) && (0..kb.leds.len()).all(|i| a.light(kb, i) == b.light(kb, i))
 }
 
+/// Where a HidServ layout's key sits in the table the keyboard answers with.
+///
+/// The two are not the same index. The default key table in each product's Windows package is
+/// in columns of **eight**, of which the last two are all but empty, and `gen_hidserv.py`
+/// numbered the keys by their place in it, eight entries in (so Esc is 8, F1 16). The keyboard
+/// answers the same table in columns of **six**, the empty rows dropped (Esc 0, F1 6): read off
+/// the K552RGB-1 package against the keyboard itself, 2026-12-03, where the only entries that
+/// then disagree are the ones an ISO keyboard shifts by its extra key.
+///
+/// Reading one as the other marked every key as changed and would have written a remapped key
+/// into another key's entry. Rows 6 and 7 have no place in the packed table and are answered
+/// elsewhere, so they have no slot here; `hs_slots` finds those by what they hold.
+pub fn hs_slot(matrix: u8) -> Option<usize> {
+    let k = (matrix as usize).checked_sub(8)?;
+    (k % 8 < 6).then(|| k / 8 * 6 + k % 8).filter(|&i| i < HS_ENTRIES)
+}
+
 /// How many of the key table entries the keyboard reports are the ones this layout has at
 /// factory defaults, out of the entries the layout can be compared on.
 ///
@@ -898,14 +905,19 @@ pub fn hs_packet(cmd: u8, off: u16, len: u8, data: &[u8]) -> [u8; 64] {
 /// Light block offsets (FUN_004190b0, FUN_0041e010, FUN_00420290).
 const HS_LIGHT: u16 = 0x2a;
 
-fn hs_read(d: &Device, kb: &Kbd, _h: &Hs) -> std::io::Result<KbConfig> {
+fn hs_read(d: &Device, kb: &Kbd, h: &Hs) -> std::io::Result<KbConfig> {
     let cfg = hs_cmd(d, 0x03, 0, 0x2c, &[])?;
     let profile = cfg.get(8 + 0x0a).copied().unwrap_or(0).min(2);
     let l = hs_cmd(d, 0x05, profile as u16 * HS_LIGHT, HS_LIGHT as u8, &[])?;
-    // the table is read by `hs_table` for --device-dump, but not put in the matrix:
-    // its entries are not the ones the layout numbers (`keys_unmapped`), so every key came out
-    // marked as changed and a write would have landed on the wrong key
-    let matrix = vec![u32::MAX; MATRIX];
+    // the keyboard orders its table its own way (`hs_slot`): a key with no slot of its own is
+    // left unset, which is "as the keyboard has it"
+    let table = hs_table(d, h, profile)?;
+    let mut matrix = vec![u32::MAX; MATRIX];
+    for k in kb.keys {
+        if let Some(v) = hs_slot(k.matrix).and_then(|i| table.get(i)) {
+            matrix[k.matrix as usize] = *v;
+        }
+    }
     let mut c = KbConfig { general: vec![0; kb.glen as usize], matrix };
     let b = &l[8..];
     c.general[..5].copy_from_slice(&[profile, b[5], b[6], b[7], b[4]]);
@@ -920,7 +932,7 @@ fn hs_read(d: &Device, kb: &Kbd, _h: &Hs) -> std::io::Result<KbConfig> {
 
 /// What `--device-dump` prints for a keyboard: the lighting as the app reads it, and, for a
 /// HidServ keyboard, the key table exactly as the keyboard holds it, which is the thing the
-/// layouts have to be numbered against (`keys_unmapped`).
+/// layouts have to be numbered against (`hs_slot`).
 pub fn dump(d: &Device, kb: &Kbd, c: &KbConfig) -> String {
     use std::fmt::Write;
     let mut o = String::new();
@@ -953,7 +965,7 @@ pub fn dump(d: &Device, kb: &Kbd, c: &KbConfig) -> String {
 }
 
 /// The key table exactly as the keyboard holds it, which is not the order the layout numbers
-/// its keys in (`keys_unmapped`). `--device-dump` prints it, so the two can be compared.
+/// its keys in (`hs_slot`). `--device-dump` prints it, so the two can be compared.
 pub fn hs_table(d: &Device, h: &Hs, profile: u8) -> std::io::Result<Vec<u32>> {
     let size = HS_ENTRIES * 3;
     let mut t = Vec::with_capacity(size);
@@ -966,16 +978,32 @@ pub fn hs_table(d: &Device, h: &Hs, profile: u8) -> std::io::Result<Vec<u32>> {
 }
 
 /// The writes of an Apply, inside 01 / 02 as the driver does: the active mode's lighting bytes
-/// (06). The key table is left as the keyboard holds it (`keys_unmapped`).
-pub fn hs_packets(kb: &Kbd, h: &Hs, new: &KbConfig, current: &KbConfig, palettes: &[[u32; COLORS]]) -> Vec<[u8; 64]> {
+/// (06), and the key table (08) in the keyboard's own order (`hs_slot`).
+/// `table` is the key table as the keyboard answered it, which is the only thing that may be
+/// written back over: a chunk carries the slots around the changed one too, and the app knows
+/// where only nine in ten of them belong (`hs_slot`).
+pub fn hs_packets(kb: &Kbd, h: &Hs, table: &[u32], new: &KbConfig, current: &KbConfig, palettes: &[[u32; COLORS]]) -> Vec<[u8; 64]> {
     let profile = current.general.first().copied().unwrap_or(0).min(2) as u16;
     let mut out = vec![hs_packet(0x01, 0, 0, &[])];
-    let entry = |c: &KbConfig, i: usize| -> [u8; 3] {
-        let v = if c.matrix[i] == u32::MAX { current.matrix[i] } else { c.matrix[i] };
-        [v as u8, (v >> 8) as u8, (v >> 16) as u8]
-    };
-    // the key table is left alone: `keys_unmapped` says why
-    let _ = (h, entry);
+    // the keyboard's own order (`hs_slot`), not the layout's: a key with no slot of its own
+    // is one the keyboard answers elsewhere and is left exactly as it holds it
+    let old: Vec<u8> = (0..HS_ENTRIES)
+        .map(|i| table.get(i).copied().unwrap_or(0))
+        .flat_map(|v| [v as u8, (v >> 8) as u8, (v >> 16) as u8])
+        .collect();
+    let mut t = old.clone();
+    for k in kb.keys {
+        let (Some(s), v) = (hs_slot(k.matrix), new.matrix[k.matrix as usize]) else { continue };
+        if v != u32::MAX && 3 * s + 3 <= t.len() {
+            t[3 * s..3 * s + 3].copy_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8]);
+        }
+    }
+    for off in (0..t.len()).step_by(0x38) {
+        let end = (off + 0x38).min(t.len());
+        if t[off..end] != old[off..end] {
+            out.push(hs_packet(0x08, profile * h.stride + off as u16, (end - off) as u8, &t[off..end]));
+        }
+    }
     let i = new.mode(kb);
     if let Some(m) = kb.leds.get(i) {
         let l = new.light(kb, i);
@@ -1113,7 +1141,8 @@ pub fn write_config(d: &Device, kb: &Kbd, new: &KbConfig, current: &KbConfig, pa
         return via_write(d, kb, v, new, current, palettes);
     }
     if let Some(h) = &kb.hs {
-        for p in hs_packets(kb, h, new, current, palettes) {
+        let table = hs_table(d, h, current.general.first().copied().unwrap_or(0).min(2))?;
+        for p in hs_packets(kb, h, &table, new, current, palettes) {
             hs_cmd(d, p[3], u16::from_le_bytes([p[5], p[6]]), p[4], &p[8..])?;
         }
         return Ok(());
@@ -1650,18 +1679,23 @@ mod tests {
         want.set_mode(&kb, 1, None);
         want.set_light(&kb, 1, Light { color: 2, speed: 0, bright: 5 });
         let new = merged(&kb, &current, &want);
-        let p = hs_packets(&kb, kb.hs.as_ref().unwrap(), &new, &current, &[DEFAULT_PALETTE; 2]);
-        // begin, the mode, its colour, end: no key table packet (08), because this layout's
-        // entry numbers are not the keyboard's (`keys_unmapped`)
-        assert!(kb.keys_unmapped());
-        assert_eq!(p.len(), 4);
-        assert!(p.iter().all(|q| q[3] != 8), "the key table must not be written");
+        // the keyboard's table: Esc at slot 0, where the layout numbers it 8
+        let mut table = vec![0u32; HS_ENTRIES];
+        table[0] = 0x290202;
+        let p = hs_packets(&kb, kb.hs.as_ref().unwrap(), &table, &new, &current, &[DEFAULT_PALETTE; 2]);
+        // Esc is entry 8 of the layout and slot 0 of the keyboard, so the key table chunk
+        // carries it first, not 24 bytes in
+        assert_eq!(hs_slot(8), Some(0));
+        assert_eq!((hs_slot(16), hs_slot(14), hs_slot(15)), (Some(6), None, None));
+        assert_eq!(p.len(), 5);
+        assert_eq!((p[1][3], p[1][4], u16::from_le_bytes([p[1][5], p[1][6]])), (8, 0x38, 0x17a));
+        assert_eq!(p[1][8..11], [0, 0, 0], "Esc disabled at slot 0");
         // mode 6, brightness 5, speed byte 5, then colour 0 (single) + RGB at 0x2a + 4
-        assert_eq!(p[1][3..11], [6, 3, 0x2a, 0, 0, 6, 5, 5]);
-        assert_eq!(p[2][3..13], [6, 4, 0x2e, 0, 0, 0, 0, 0xff, 0, 0]);
-        assert_eq!(p[3][3], 2);
-        let sum: u32 = p[1][3..].iter().map(|&b| b as u32).sum();
-        assert_eq!(u16::from_le_bytes([p[1][1], p[1][2]]), sum as u16);
+        assert_eq!(p[2][3..11], [6, 3, 0x2a, 0, 0, 6, 5, 5]);
+        assert_eq!(p[3][3..13], [6, 4, 0x2e, 0, 0, 0, 0, 0xff, 0, 0]);
+        assert_eq!(p[4][3], 2);
+        let sum: u32 = p[2][3..].iter().map(|&b| b as u32).sum();
+        assert_eq!(u16::from_le_bytes([p[2][1], p[2][2]]), sum as u16);
     }
 
     /// A HidServ keyboard answers the colour it is lit in, not the palette slot the window

@@ -1824,6 +1824,12 @@ impl State {
 
     // ---------------------------------------------------------- keyboards
 
+    /// May this key be remapped? A HidServ keyboard answers a tenth of its keys outside the
+    /// table the app can place (`kbd::hs_slot`), and those it leaves exactly as it holds them.
+    fn kremap(&self, kb: &crate::kbd::Kbd, k: usize) -> bool {
+        !kb.hs_keys() || kb.keys.get(k).is_some_and(|key| crate::kbd::hs_slot(key.matrix).is_some())
+    }
+
     fn kcode(&self, k: usize) -> u32 {
         match (crate::models::current().kb, &self.kprof) {
             (Some(kb), Some(pr)) => kb.keys.get(k).map(|key| pr.cfg.matrix[key.matrix as usize]).unwrap_or(0),
@@ -1887,7 +1893,7 @@ impl State {
                 p.cv.frame(r, 1, WHITE);
                 hot = Some(i);
             }
-            if self.pressed(0, r) && !kb.keys_unmapped() {
+            if self.pressed(0, r) && self.kremap(kb, i) {
                 let items = self.key_menu(s, i);
                 let h = MENU_ITEM_H * items.len() as i32;
                 let x = (r.x + r.w / 2).min(WIN_W - MENU_W - 4);
@@ -1896,9 +1902,9 @@ impl State {
             }
         }
         let line = match hot {
-            // the layout's entries are not the keyboard's (`keys_unmapped`): say so rather than
+            // a key the keyboard answers outside its packed table (`kbd::hs_slot`): say so rather than
             // offer a remap that would land on another key
-            _ if kb.keys_unmapped() => s.s("KBD", 19),
+            Some(i) if !self.kremap(kb, i) => s.s("KBD", 19),
             Some(i) => {
                 let k = &kb.keys[i];
                 let now = kfunc_label(s, kb, self.kcode(i));

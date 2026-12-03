@@ -556,8 +556,6 @@ pub struct State {
     kprof: Option<crate::kbd::KbProfile>,
     ksaved: Option<crate::kbd::KbProfile>,
     kdev: Option<(crate::device::Device, crate::kbd::KbConfig)>,
-    /// When the mouse was last asked what its own buttons did (`poll_device_live`).
-    live: Instant,
     /// Live window: follows devices being plugged in and out (None for screenshots and --no-device).
     hotplug: Option<Hotplug>,
 }
@@ -599,7 +597,6 @@ impl State {
         let dir = crate::models::current().profile_dir(&base);
         let (profiles, macros) = Self::load_dir(&dir);
         let mut st = State {
-            live: Instant::now(),
             tab: 0,
             kpaint: false,
             kbrush: 0,
@@ -734,45 +731,6 @@ impl State {
         }
     }
 
-    /// Once a second, what the mouse's own buttons did: its switch button selects a profile and
-    /// its DPI button steps through the stages, and the window read both exactly once, when it
-    /// opened the mouse. Pressing either therefore only showed up after closing and reopening.
-    ///
-    /// Only a value the *mouse* has moved is taken: what is on screen is compared against what
-    /// the mouse held when it was last read, not against the mouse itself, so an unsaved edit is
-    /// never undone by this.
-    fn poll_device_live(&mut self) {
-        if self.hotplug.is_none() || self.busy.is_some() || !self.layers.is_empty() {
-            return;
-        }
-        if self.live.elapsed() < std::time::Duration::from_secs(1) {
-            return;
-        }
-        self.live = Instant::now();
-        let Some((d, cfg)) = &self.device else { return };
-        let Ok((active, stage)) = crate::device::read_live(d) else { return };
-        let (was_active, was_stage) = (cfg.active, cfg.profiles.get(active as usize).map(|p| p.stage));
-        let p = active as usize;
-        if was_active != active {
-            if let Some((_, cfg)) = &mut self.device {
-                cfg.active = active;
-            }
-            self.cur = p.min(self.profiles.len().saturating_sub(1));
-        }
-        if was_stage.is_some_and(|w| w != stage) {
-            if let Some((_, cfg)) = &mut self.device {
-                cfg.profiles[p].stage = stage;
-            }
-            let v = (stage as usize).min(4);
-            // the mouse did this, so it is not an edit waiting to be applied
-            for set in [&mut self.profiles, &mut self.saved] {
-                if let Some(pr) = set.get_mut(p) {
-                    pr.dpi_stage = v;
-                }
-            }
-        }
-    }
-
     /// Starts following plugged and unplugged devices (live window only).
     pub fn enable_hotplug(&mut self) {
         let found = crate::device::scan();
@@ -791,16 +749,8 @@ impl State {
             (Some((d, _)), _) | (_, Some((d, _))) => format!("{} on {}", crate::models::current().name, d.path.display()),
             _ => "nothing open".to_string(),
         };
-        let live = match (&self.device, crate::models::current().is_kbd()) {
-            (Some((_, cfg)), false) => format!(
-                "  profile {} stage {}",
-                cfg.active + 1,
-                self.profiles.get(self.cur).map_or(0, |p| p.dpi_stage) + 1
-            ),
-            _ => String::new(),
-        };
         format!(
-            "plugged {:<12} working on {:<34}{}{live}",
+            "plugged {:<12} working on {:<34}{}",
             ports.join(","),
             on,
             if asking { "asking which device" } else { "" }
@@ -813,7 +763,6 @@ impl State {
             h.last = Instant::now() - std::time::Duration::from_secs(2);
         }
         self.poll_hotplug();
-        self.poll_device_live();
     }
 
     /// Every second: plugging or unplugging one of several devices asks which to configure,
@@ -1219,7 +1168,6 @@ impl State {
         }
         self.inp = inp;
         self.poll_hotplug();
-        self.poll_device_live();
         cv.clear();
         let mut p = P { r, cv };
         if self.no_device() {

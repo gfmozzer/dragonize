@@ -175,6 +175,50 @@ pub fn entry(e: &[u8]) -> u32 {
     }
 }
 
+/// Byte of the Led block holding the mode the lighting is in.
+const LIGHT_MODE: usize = 10;
+/// Where that block's per-mode settings start, two bytes a mode.
+const LIGHT_TABLE: usize = 56;
+
+/// What the Led block says about the lighting: which mode is on, and what each mode keeps for
+/// itself.
+///
+/// Byte 10 is the mode. From byte 56 there are two bytes a mode, `[brightness, speed << 4 | x]`,
+/// indexed by that same mode number, so the settings on screen are the ones at
+/// `56 + 2 * mode`.
+///
+/// Worked out from a K686-PRO-SE in issue #2, one keystroke at a time. Its reporter stepped the
+/// brightness down four times and dumped after each, and byte 62 of a keyboard in mode 3 went
+/// 4, 3, 2, 1, 0 with the lights off at 0, matching what the keyboard showed. Stepping the
+/// speed down moved byte 63 through 0x47, 0x37, 0x27, 0x17, 0x07, so the speed is the high
+/// nibble. The low nibble belongs to the mode rather than the speed: it is 7 for some modes and
+/// 4 for others and never moved while the speed did.
+pub fn light(b: &[u8]) -> String {
+    use std::fmt::Write;
+    let Some(&mode) = b.get(LIGHT_MODE) else {
+        return String::new();
+    };
+    let mut o = format!("  lighting: mode {mode}");
+    let at = LIGHT_TABLE + 2 * mode as usize;
+    match (b.get(at), b.get(at + 1)) {
+        (Some(bright), Some(speed)) => {
+            let _ = writeln!(o, ", brightness {bright} of 4, speed {} of 4", speed >> 4);
+        }
+        _ => {
+            let _ = writeln!(o, ", which the block has no entry for");
+            return o;
+        }
+    }
+    let _ = writeln!(o, "  every mode's own settings, from byte {LIGHT_TABLE}:");
+    // the block closes with 5a a5, which is not a mode
+    let end = b.len().saturating_sub(2);
+    for (i, e) in b[LIGHT_TABLE..end].chunks_exact(2).enumerate() {
+        let here = if i as u8 == mode { " <- on" } else { "" };
+        let _ = writeln!(o, "    mode {i:2}: brightness {}, speed {}, low nibble {}{here}", e[0], e[1] >> 4, e[1] & 0xf);
+    }
+    o
+}
+
 /// What the entries of a Matrix block say, four bytes each: `00 <modifier bits> 00 <usage>`.
 ///
 /// They are in the order the HidServ keyboards answer their own table in, six to a column of
@@ -235,6 +279,9 @@ pub fn dump(d: &Device) -> String {
                     .collect();
                 let _ = writeln!(o, "{c:?}[{arg}] answered with: {}", h.join(" | "));
                 let _ = writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b));
+                if matches!(c, Cmd::Led) {
+                    let _ = write!(o, "{}", light(&b));
+                }
                 if matches!(c, Cmd::Matrix) && arg == 0 {
                     let _ = write!(o, "{}", matrix(&b));
                 }
@@ -294,6 +341,59 @@ mod tests {
     /// The dump of issue #2 read the password's answer as the Led block and again as the Game
     /// block, because whatever was in the report was taken as the answer. An answer belongs to
     /// the request that asked for it only when it repeats that request's header.
+    /// The Led block of the K686-PRO-SE in issue #2, as it answered with the lighting at full
+    /// brightness and full speed. Its reporter then stepped each one down four times, dumping
+    /// after every press, and exactly one byte moved each time.
+    const K686_LED: [u8; 0x80] = [
+        0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x07, 0x00, 0x03, 0x20,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0xff,
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x04, 0x47,
+        0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+        0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x03, 0x47, 0x04, 0x07,
+        0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47, 0x04, 0x47,
+        0x04, 0x47, 0x07, 0x47, 0x07, 0x47, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44,
+        0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x07, 0x44, 0x04, 0x04, 0x04, 0x04,
+        0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x5a, 0xa5,
+    ];
+
+    /// The brightness and the speed of a G5 keyboard are two bytes of the Led block, indexed by
+    /// the mode the keyboard is in rather than sitting at a fixed place.
+    ///
+    /// That keyboard was in mode 3, and the bytes that moved under its own Fn keys were 62 and
+    /// 63, which is where `56 + 2 * 3` lands. Nothing else in the block moved, through eight
+    /// dumps.
+    #[test]
+    fn the_lighting_a_keyboard_shows_is_the_entry_of_the_mode_it_is_in() {
+        let mode = K686_LED[LIGHT_MODE] as usize;
+        assert_eq!(mode, 3);
+        assert_eq!(LIGHT_TABLE + 2 * mode, 62);
+        assert_eq!((K686_LED[62], K686_LED[63] >> 4), (4, 4), "full brightness, full speed");
+
+        // stepping the brightness down four times took byte 62 to 0, with the lights off
+        for (presses, want) in [(1, 3), (2, 2), (3, 1), (4, 0)] {
+            let mut b = K686_LED;
+            b[62] = 4 - presses;
+            assert!(light(&b).contains(&format!("brightness {want} of 4")));
+        }
+
+        // stepping the speed down moved only the high nibble of byte 63
+        for (raw, want) in [(0x37u8, 3), (0x27, 2), (0x17, 1), (0x07, 0)] {
+            let mut b = K686_LED;
+            b[63] = raw;
+            let out = light(&b);
+            assert!(out.contains(&format!("speed {want} of 4")));
+            assert!(out.contains("brightness 4 of 4"), "the brightness did not move with it");
+        }
+
+        // the low nibble belongs to the mode: 7 here, 4 for the modes further down the table
+        assert_eq!(K686_LED[63] & 0xf, 7);
+        assert_eq!(K686_LED[103] & 0xf, 4);
+
+        assert!(light(&K686_LED).contains("mode  3: brightness 4, speed 4, low nibble 7 <- on"));
+    }
+
     #[test]
     fn an_answer_belongs_to_the_request_that_echoes_in_it() {
         let mut head = vec![0u8; HEAD + 4];

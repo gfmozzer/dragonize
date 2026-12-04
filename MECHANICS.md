@@ -110,8 +110,12 @@ cable protocol: `CDev916KB` keeps the interface with the 0x408-byte feature
 report 6 (`src/kbd.rs`) and `CDevG5KB`, the `KB.ini Fw=24` builds, the one with
 the 0x208-byte report of `src/g5.rs`, where everything is a block read or
 written by one command. The descriptor says which, so the keyboard is found and
-named either way; the layout inside a CDevG5KB block is not decoded, so such a
-keyboard is named but not configured and `--kbd-dump` prints its blocks.
+named either way. Two blocks of a CDevG5KB keyboard are decoded, both read
+only: a Matrix block is the key table, six entries to a column of the matrix,
+and in a Led block byte 10 is the lighting mode while two bytes from byte 56,
+indexed by that same mode, hold that mode's brightness and its speed in the
+high nibble. Writing any of it is not done, so such a keyboard is named but not
+configured and `--kbd-dump` prints its blocks with what is decoded under them.
 A keyboard on its 2.4 GHz dongle is a usb id of its own (`src/models_wl.rs`,
 read out of each package by `tools/re/fleet/gen_wl_ids.py`) and another
 protocol: 20-byte interrupt reports with a checksum, `src/dg.rs`. The dongle

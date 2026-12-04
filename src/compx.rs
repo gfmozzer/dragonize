@@ -82,6 +82,58 @@ impl Sizes {
     }
 }
 
+/// The command codes that read and write the settings flash. Two driver families speak this
+/// same packet over feature report 8 and they do not agree on these two numbers.
+///
+/// The builds whose Cfg.ini has a `[DEV_n]` section, the ones whose mice answer CheckPsd with a
+/// CID and a MID, read with 4 and write with 3. That is ReadEEPROM and WriteEEPROM of build
+/// 2bb2937b, the M656's own driver, decompiled for issue #9: `uStack_34 = 4` then
+/// `SendCommand`, and the answer is taken only when its status byte is 0 and it echoes the
+/// address asked for. The packet around the command is byte for byte the one this module
+/// already builds.
+///
+/// The other builds, the Lowerdev.dll ones, read with 8 and write with 7.
+///
+/// The registry already separates them: a CompxFeature model carries its CID and MID in `bcd`,
+/// and only the `[DEV_n]` builds have any. Six of the fourteen do.
+const PAIRS: [(u8, u8); 2] = [(8, 7), (4, 3)];
+
+fn eeprom(model: &Model) -> (u8, u8) {
+    match model.bcd != (0, 0) {
+        true => PAIRS[1],
+        false => PAIRS[0],
+    }
+}
+
+/// The pair this mouse actually uses, settled by asking it rather than by trusting the
+/// registry alone.
+///
+/// Only the read is ever put to the mouse. A read it does not understand is refused and costs
+/// nothing; a write it misunderstands is not something to find out by trying, and the same
+/// number is a read in one family and a write in the other. So the write is never probed: it
+/// is the partner of whichever read answered.
+///
+/// The mouse says which it understood. Byte 2 of the answer is 0 when it served the request
+/// and 1 when it refused it, so this is a question with a real answer rather than a guess.
+///
+/// `eeprom` gives the order to try, so a mouse the registry has right costs one exchange and
+/// a mouse it has wrong still works.
+fn negotiate(d: &Device) -> (u8, u8) {
+    let first = eeprom(d.found.model);
+    if !matches!(d.found.model.proto, crate::models::Proto::CompxFeature) {
+        return first;
+    }
+    // every pair known to this protocol, the registry's guess first. A read is the only thing
+    // put to the mouse, so this list holds no write code that is not the partner of a read
+    // already tried.
+    for pair in [first, PAIRS[0], PAIRS[1]] {
+        if xfer_tries(d, true, pair.0, 0, &[], 1, 1).is_ok() {
+            return pair;
+        }
+    }
+    first
+}
+
 /// Data bytes one exchange of the mouse in hand carries.
 fn step(d: &Device) -> usize {
     Sizes::of(d, crate::models::current().proto == crate::models::Proto::CompxFeature).data()
@@ -96,9 +148,13 @@ fn xfer(d: &Device, cmd: u8, addr: u16, data: &[u8], len: u8) -> std::io::Result
 /// `feature`: the OemDrv builds: SetFeature, answer = input report 9 [9 cmd status ..], which
 /// closes with the same check byte as the question does
 fn xfer_via(d: &Device, feature: bool, cmd: u8, addr: u16, data: &[u8], len: u8) -> std::io::Result<[u8; 10]> {
+    xfer_tries(d, feature, cmd, addr, data, len, 3)
+}
+
+fn xfer_tries(d: &Device, feature: bool, cmd: u8, addr: u16, data: &[u8], len: u8, tries: u8) -> std::io::Result<[u8; 10]> {
     let p = packet(cmd, addr, data, len);
     let z = Sizes::of(d, feature);
-    for _ in 0..3 {
+    for _ in 0..tries {
         if feature {
             d.set_feature(&p[..z.out], z.out)?;
         } else {
@@ -147,9 +203,10 @@ pub fn psd_via(d: &Device, feature: bool) -> Option<(u8, u8)> {
 fn read_flash(d: &Device, addr: u16, n: usize) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(n);
     let step = step(d);
+    let rd = negotiate(d).0;
     while out.len() < n {
         let k = (n - out.len()).min(step);
-        let r = xfer(d, 8, addr + out.len() as u16, &[], k as u8)?;
+        let r = xfer(d, rd, addr + out.len() as u16, &[], k as u8)?;
         out.extend_from_slice(&r[..k]);
     }
     Ok(out)
@@ -157,8 +214,9 @@ fn read_flash(d: &Device, addr: u16, n: usize) -> std::io::Result<Vec<u8>> {
 
 fn write_flash(d: &Device, addr: u16, data: &[u8]) -> std::io::Result<()> {
     let step = step(d);
+    let wr = negotiate(d).1;
     for (i, c) in data.chunks(step).enumerate() {
-        xfer(d, 7, addr + (step * i) as u16, c, c.len() as u8)?;
+        xfer(d, wr, addr + (step * i) as u16, c, c.len() as u8)?;
     }
     Ok(())
 }
@@ -398,6 +456,26 @@ pub fn decode_func(b: [u8; 4]) -> Option<Func> {
 mod tests {
     use super::*;
 
+    /// The two driver families do not agree on which command reads the settings and which
+    /// writes them, and the registry tells them apart by whether the model carries a CID and
+    /// MID. Getting this wrong is what kept the M656 of issue #9 silent: it was asked to read
+    /// with 8, which is its neighbour family's read and nothing of its own.
+    #[test]
+    fn the_read_and_write_commands_follow_the_driver_family() {
+        let dev_n = crate::models::by_key("m656").expect("m656 in the registry");
+        assert_ne!(dev_n.bcd, (0, 0), "a DEV_n model carries its CID and MID");
+        assert_eq!(eeprom(dev_n), (4, 3));
+
+        let lowerdev = crate::models::by_key("m810rgb-pro").expect("m810rgb-pro in the registry");
+        assert_eq!(lowerdev.bcd, (0, 0));
+        assert_eq!(eeprom(lowerdev), (8, 7));
+
+        // the write of a pair is never probed, so no pair's write may also be some pair's read
+        for (_, w) in PAIRS {
+            assert!(!PAIRS.iter().any(|p| p.0 == w), "a write code is never tried as a read");
+        }
+    }
+
     /// The M656 of issue #9 declares both reports of the exchange as fifteen bytes, so its
     /// command stops before the check byte and its answer carries nine data bytes, not ten.
     /// A mouse declaring the full length, and one whose descriptor cannot be read, keep the
@@ -518,9 +596,10 @@ pub fn probe(d: &Device) -> String {
     ];
     // command 1 is CheckPsd with the driver's own challenge; command 8 reads ten bytes of the
     // settings flash at zero. Both only ask.
+    let rd = negotiate(d).0;
     let asks: [(&str, [u8; 17]); 2] = [
         ("CheckPsd", packet(1, 0, &[0x11, 0x22, 0x33, 0x44], 8)),
-        ("read flash at 0", packet(8, 0, &[], 10)),
+        ("read flash at 0", packet(rd, 0, &[], 10)),
     ];
 
     for (what, feature, id, size) in ways {
@@ -577,12 +656,12 @@ pub fn probe(d: &Device) -> String {
     // refuses ten may still answer a shorter one (issue #9).
     let z = Sizes::of(d, true);
     s += &format!(
-        "\nflash reads of every length, on feature report 8 at {} bytes (this mouse carries {} of data)\n",
+        "\nflash reads of every length, command {rd} on feature report 8 at {} bytes (this mouse carries {} of data)\n",
         z.out,
         z.data()
     );
     for len in 1..=10u8 {
-        let mut p = packet(8, 0, &[], len);
+        let mut p = packet(rd, 0, &[], len);
         if z.out < p.len() {
             p[z.out - 1] = chk(&p[..z.out - 1]);
         }

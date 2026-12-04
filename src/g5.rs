@@ -177,8 +177,12 @@ pub fn entry(e: &[u8]) -> u32 {
 
 /// Byte of the Led block holding the mode the lighting is in.
 const LIGHT_MODE: usize = 10;
-/// Where that block's per-mode settings start, two bytes a mode.
+/// Where that block's per-mode settings start: `ff ff` for the off mode, then two bytes a mode.
 const LIGHT_TABLE: usize = 56;
+/// The mode that is the lighting off, which keeps nothing of its own.
+const OFF_MODE: u8 = 0;
+/// What the colour nibble reads as on a mode set to a random colour (registry `Kbd::random`).
+const RANDOM_COLOUR: u8 = 7;
 
 /// What the registry calls each lighting mode of this keyboard.
 ///
@@ -195,94 +199,107 @@ pub fn mode_names(models: &[&'static crate::models::Model]) -> Vec<(u8, &'static
         .collect()
 }
 
-/// A setting as the block holds it. 0xff is what an entry holds when its mode keeps none, which
-/// is how the off mode reads, and a value past the four steps the keyboard offers is printed as
-/// it stands rather than dressed up as one of them.
+/// A setting as the block holds it. A value past the four steps the keyboard offers is printed
+/// as it stands rather than dressed up as one of them.
 fn step(v: u8) -> String {
     match v {
-        0xff => "none".into(),
         0..=4 => format!("{v} of 4"),
         _ => format!("{v}, which is past the four steps"),
     }
 }
 
+/// Where a mode keeps its settings in the block.
+///
+/// The off mode has none: `FUN_0048c760` of the K686AK-RGB-PRO build de7646c7 writes `ff ff`
+/// into bytes 56 and 57 and then fills one two-byte record from byte 58 for each mode of the
+/// product's own list, in that list's order. So a mode is found by its place in the list and
+/// not by its number. The two agree while the numbers run 1, 2, 3 with no gap, and part company
+/// at the first one missing: on a keyboard whose list ends 18, 21, the entry of 21 is at byte
+/// 94 and not at 98.
+fn entry_of(names: &[(u8, &'static str)], mode: u8) -> Option<usize> {
+    if mode == OFF_MODE {
+        return None;
+    }
+    let k = names.iter().filter(|(hw, _)| *hw != OFF_MODE).position(|(hw, _)| *hw == mode)?;
+    Some(LIGHT_TABLE + 2 + 2 * k)
+}
+
 /// What the Led block says about the lighting: which mode is on, and what each mode keeps for
 /// itself.
 ///
-/// Byte 10 is the mode. From byte 56 there are two bytes a mode, `[brightness, speed << 4 | x]`,
-/// indexed by that same mode number, so the settings on screen are the ones at
-/// `56 + 2 * mode`.
+/// Byte 10 is the mode, and from byte 58 each mode of the product's list has two bytes of its
+/// own, `[brightness, speed << 4 | colour]`.
 ///
 /// Worked out from a K686-PRO-SE in issue #2, one keystroke at a time. Its reporter stepped the
-/// brightness down four times and dumped after each, and byte 62 of a keyboard in mode 3 went
-/// 4, 3, 2, 1, 0 with the lights off at 0, matching what the keyboard showed. Stepping the
-/// speed down moved byte 63 through 0x47, 0x37, 0x27, 0x17, 0x07, so the speed is the high
-/// nibble. The low nibble belongs to the mode rather than the speed: it is 7 for some modes and
-/// 4 for others and never moved while the speed did.
+/// brightness down four times and dumped after each, and byte 62 of a keyboard on the third
+/// mode of its list went 4, 3, 2, 1, 0 with the lights off at 0, matching what the keyboard
+/// showed. Stepping the speed down moved only the high nibble of byte 63, through 0x47, 0x37,
+/// 0x27, 0x17, 0x07. The registry holds `light` and `speed` as 0 to 4 for this product, which
+/// is the range both moved through, and `random` as 7, which is what the low nibble reads as
+/// on every mode set to a random colour.
 ///
-/// The mode number is the `hw` of the registry's own lighting modes. He then named six of them
-/// off the keyboard and all six matched what the registry already held for that product, off
-/// 0, fixed on 1, respire 2, rainbow 3, flash away 4, ripples shining 7, so the modes are named
-/// here from the registry rather than guessed. The entry of the off mode is `ff ff`, which is no
-/// brightness and no speed rather than 255 and 15.
+/// He then named six modes off the keyboard and all six were the numbers the registry already
+/// held, off 0, fixed on 1, respire 2, rainbow 3, flash away 4, ripples shining 7, so the modes
+/// are named from the registry rather than guessed.
 pub fn light(b: &[u8], names: &[(u8, &'static str)]) -> String {
     use std::fmt::Write;
     let Some(&mode) = b.get(LIGHT_MODE) else {
         return String::new();
     };
     let named = |m: u8| names.iter().find(|(hw, _)| *hw == m).map(|(_, n)| *n);
-    let entry = |m: u8| {
-        let at = LIGHT_TABLE + 2 * m as usize;
+    let read = |m: u8| {
+        let at = entry_of(names, m)?;
         match (b.get(at), b.get(at + 1)) {
             (Some(&bright), Some(&speed)) => Some((bright, speed)),
             _ => None,
         }
+    };
+    let colour = |c: u8| match c {
+        RANDOM_COLOUR => "random".to_string(),
+        _ => format!("{c}"),
     };
 
     let mut o = format!("  lighting: mode {mode}");
     if let Some(n) = named(mode) {
         let _ = write!(o, " ({n})");
     }
-    match entry(mode) {
-        Some((bright, speed)) if (bright, speed) == (0xff, 0xff) => {
+    match (mode == OFF_MODE, read(mode)) {
+        (true, _) => {
             let _ = writeln!(o, ", which keeps no brightness or speed of its own");
         }
-        Some((bright, speed)) => {
-            let _ = writeln!(o, ", brightness {}, speed {}", step(bright), step(speed >> 4));
+        (false, Some((bright, speed))) => {
+            let _ = writeln!(
+                o,
+                ", brightness {}, speed {}, colour {}",
+                step(bright),
+                step(speed >> 4),
+                colour(speed & 0xf)
+            );
         }
-        None => {
-            let _ = writeln!(o, ", which the block has no entry for");
+        (false, None) => {
+            let _ = writeln!(o, ", which this keyboard's list has no entry for");
             return o;
         }
     }
 
-    // where the registry knows this keyboard's modes, only those are modes: the table has more
-    // slots than any keyboard has effects, and what sits in the rest is not a setting
-    let modes: Vec<u8> = match names.is_empty() {
-        false => {
-            let mut m: Vec<u8> = names.iter().map(|(hw, _)| *hw).collect();
-            m.sort_unstable();
-            m
-        }
-        // the block closes with 5a a5, which is not a mode
-        true => (0..((b.len().saturating_sub(2 + LIGHT_TABLE)) / 2) as u8).collect(),
-    };
-    let _ = writeln!(o, "  every mode's own settings, from byte {LIGHT_TABLE}:");
-    for m in modes {
-        let Some((bright, speed)) = entry(m) else { continue };
-        let here = if m == mode { " <- on" } else { "" };
-        let name = named(m).map(|n| format!(" {n}")).unwrap_or_default();
-        match (bright, speed) {
-            (0xff, 0xff) => {
-                let _ = writeln!(o, "    mode {m:2}{name}: no settings of its own{here}");
+    if names.is_empty() {
+        let _ = writeln!(o, "  the rest of the table cannot be read without the product's mode list");
+        return o;
+    }
+    let _ = writeln!(o, "  every mode's own settings:");
+    for &(hw, name) in names {
+        let here = if hw == mode { " <- on" } else { "" };
+        match read(hw) {
+            None => {
+                let _ = writeln!(o, "    mode {hw:2} {name}: no settings of its own{here}");
             }
-            _ => {
+            Some((bright, speed)) => {
                 let _ = writeln!(
                     o,
-                    "    mode {m:2}{name}: brightness {}, speed {}, low nibble {}{here}",
+                    "    mode {hw:2} {name}: brightness {}, speed {}, colour {}{here}",
                     step(bright),
                     step(speed >> 4),
-                    speed & 0xf
+                    colour(speed & 0xf)
                 );
             }
         }
@@ -425,15 +442,12 @@ mod tests {
     /// The Led block of the K686-PRO-SE in issue #2, as it answered with the lighting at full
     /// brightness and full speed. Its reporter then stepped each one down four times, dumping
     /// after every press, and exactly one byte moved each time.
-    /// Its six modes, as the registry names them.
-    const K686_MODES: &[(u8, &str)] = &[
-        (0, "OFF"),
-        (1, "Fixed on"),
-        (2, "Respire"),
-        (3, "Rainbow"),
-        (4, "Flash away"),
-        (7, "Ripples shining"),
-    ];
+    /// The products that keyboard's password names, and their agreed mode list.
+    fn k686_modes() -> Vec<(u8, &'static str)> {
+        let k = crate::models::identify_kbds(0x258a, 0x010c, [0x03, 0x00, 0x00, 0x00, 0x01, 0x20]);
+        assert!(k.len() > 1, "that password names more than one product");
+        mode_names(&k)
+    }
 
     const K686_LED: [u8; 0x80] = [
         0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x07, 0x00, 0x03, 0x20,
@@ -457,33 +471,51 @@ mod tests {
     /// dumps.
     #[test]
     fn the_lighting_a_keyboard_shows_is_the_entry_of_the_mode_it_is_in() {
-        let mode = K686_LED[LIGHT_MODE] as usize;
+        let names = k686_modes();
+        let mode = K686_LED[LIGHT_MODE];
         assert_eq!(mode, 3);
-        assert_eq!(LIGHT_TABLE + 2 * mode, 62);
+        assert_eq!(entry_of(&names, mode), Some(62));
         assert_eq!((K686_LED[62], K686_LED[63] >> 4), (4, 4), "full brightness, full speed");
 
         // stepping the brightness down four times took byte 62 to 0, with the lights off
         for (presses, want) in [(1, 3), (2, 2), (3, 1), (4, 0)] {
             let mut b = K686_LED;
             b[62] = 4 - presses;
-            assert!(light(&b, K686_MODES).contains(&format!("brightness {want} of 4")));
+            assert!(light(&b, &names).contains(&format!("brightness {want} of 4")));
         }
 
         // stepping the speed down moved only the high nibble of byte 63
         for (raw, want) in [(0x37u8, 3), (0x27, 2), (0x17, 1), (0x07, 0)] {
             let mut b = K686_LED;
             b[63] = raw;
-            let out = light(&b, K686_MODES);
+            let out = light(&b, &names);
             assert!(out.contains(&format!("speed {want} of 4")));
             assert!(out.contains("brightness 4 of 4"), "the brightness did not move with it");
         }
 
-        // the low nibble belongs to the mode: 7 here, 4 for the modes further down the table
-        assert_eq!(K686_LED[63] & 0xf, 7);
-        assert_eq!(K686_LED[103] & 0xf, 4);
+        // the low nibble is the colour, and 7 is the random one the registry holds for it
+        assert_eq!(K686_LED[63] & 0xf, RANDOM_COLOUR);
+        assert!(light(&K686_LED, &names)
+            .contains("mode  3 Rainbow: brightness 4 of 4, speed 4 of 4, colour random <- on"));
+    }
 
-        assert!(light(&K686_LED, K686_MODES)
-            .contains("mode  3 Rainbow: brightness 4 of 4, speed 4 of 4, low nibble 7 <- on"));
+    /// A mode is found by its place in the product's list, not by its number.
+    ///
+    /// This keyboard's list runs 1 to 18 and then jumps to 21, so the entry of 21 is the
+    /// nineteenth record, at byte 94. Indexing by the number instead would read byte 98, which
+    /// is past the table and held 07 on the keyboard in issue #2, a brightness it does not have.
+    #[test]
+    fn a_gap_in_the_mode_list_moves_every_entry_after_it() {
+        let names = k686_modes();
+        assert_eq!(entry_of(&names, 1), Some(58), "the first mode of the list");
+        assert_eq!(entry_of(&names, 3), Some(62), "the one its reporter was on");
+        assert_eq!(entry_of(&names, 18), Some(92), "the last before the gap");
+        assert_eq!(entry_of(&names, 21), Some(94), "not 98: 19 and 20 are not in the list");
+        assert_eq!(entry_of(&names, OFF_MODE), None, "the off mode keeps nothing");
+
+        // 56 and 57 are the off mode's `ff ff`, so no mode's entry starts there
+        assert!(names.iter().all(|&(hw, _)| entry_of(&names, hw) != Some(56)));
+        assert_eq!((K686_LED[56], K686_LED[57]), (0xff, 0xff));
     }
 
     /// The six modes its reporter named off the keyboard, in his own words.
@@ -493,9 +525,7 @@ mod tests {
     /// what lets the modes be named from the registry instead of guessed.
     #[test]
     fn a_mode_number_is_the_registrys_own_number_for_that_effect() {
-        let k686 = crate::models::identify_kbds(0x258a, 0x010c, [0x03, 0x00, 0x00, 0x00, 0x01, 0x20]);
-        assert!(k686.len() > 1, "that password names more than one product");
-        let names = mode_names(&k686);
+        let names = k686_modes();
         for (hw, said) in [
             (0, "OFF"),
             (1, "Fixed on"),
@@ -511,14 +541,15 @@ mod tests {
     /// The off mode keeps `ff ff`, which is no settings rather than brightness 255 and speed 15.
     #[test]
     fn the_off_mode_keeps_no_brightness_of_its_own() {
+        let names = k686_modes();
         let mut b = K686_LED;
-        b[LIGHT_MODE] = 0;
+        b[LIGHT_MODE] = OFF_MODE;
         assert_eq!((b[56], b[57]), (0xff, 0xff));
-        let out = light(&b, K686_MODES);
+        let out = light(&b, &names);
         assert!(out.contains("mode 0 (OFF), which keeps no brightness or speed of its own"), "{out}");
         assert!(!out.contains("255"), "{out}");
 
-        // the slots past the modes the registry knows are not modes, so they are not listed
+        // the slots past the modes the list knows are not modes, so they are not listed
         assert!(!out.contains("mode 30"), "{out}");
     }
 

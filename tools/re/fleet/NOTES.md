@@ -216,11 +216,31 @@ vtable at 0x60eb7c: 3 Matrix (arg = layer, GetMatrix 0x83), 4 Led (0x84), 5 Macr
 GetPassword** (FUN_0048b5a0), the same six bytes the wired CDev916KB and the dongle answer, so
 the same registry entry names the product.
 
-What the blocks hold is not decoded: `CDevG5KB::ApplySetting` (vtable slot 13, FUN_0048cb20,
-filling the 0x80-byte Led block in FUN_0048c760) serialises the app's own model, not the
-ProAddr / KeyAddr window of CDev916KB. `dragonize --kbd-dump` prints them as they are. The
-dongle of the same firmware carries the same blocks over the packets of `dg.rs`, so decoding
-them once answers both.
+`CDevG5KB::ApplySetting` (vtable slot 13, FUN_0048cb20) serialises the app's own model, not the
+ProAddr / KeyAddr window of CDev916KB. What it does with the 0x80-byte Led block is read it,
+change it and write it back, with no commit after:
+
+```c
+(**(code **)(*this + 100))(&cfg, 0x80);    // vtable 0x64: read,  logged "Cfg(Load): "
+FUN_0048c760(this, model);                 // overwrite the fields the app owns
+(**(code **)(*this + 0x60))(&cfg, 0x80);   // vtable 0x60: write, logged "Cfg(Save): "
+```
+
+FUN_0048c760 fills it (the block is in EBX, hence `unaff_EBX` in the decompile):
+
+- byte 10, the lighting mode, from a per-mode record of stride 0x28
+- bytes 56 and 57 set to `ff ff`, which is the off mode having no settings
+- from byte 58, two bytes per mode of the product's own list, in that list's order:
+  `[brightness, speed << 4 | colour]`. Indexed by place in the list and not by mode number, so
+  a list running 1 to 18 and then 21 puts 21 at byte 94
+- the colour nibble is the registry's own colour index, `Kbd::random` (7 here) being the
+  random one
+
+Confirmed against a K686-PRO-SE in issue #2: its reporter stepped the brightness and the speed
+one press at a time and dumped after each, and named six effects whose numbers were the ones
+the registry already held. `dragonize --kbd-dump` decodes this. The macro and matrix blocks are
+still printed as they are. The dongle of the same firmware carries the same blocks over the
+packets of `dg.rs`, so decoding them once answers both.
 
 ### The 2.4 GHz dongle (CDev3632 / CDevCombo, `src/dg.rs`)
 

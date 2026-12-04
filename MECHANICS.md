@@ -120,8 +120,14 @@ number, so a list that skips one moves every entry after it. That number is the
 `hw` of the registry's own `LedOpt`, so the effects are named from the registry
 (`identify_kbds`, and only where every model one password names agrees), and
 the colour is its colour index, `Kbd::random` being the random one.
-Writing any of it is not done, so such a keyboard is named but not configured
-and `--kbd-dump` prints its blocks with what is decoded under them.
+`--kbd-dump` prints its blocks with what is decoded under them, and
+`--kbd-light` sets the lighting: the mode, and that mode's own brightness,
+speed and colour. That write is the one the driver does, a read of the 0x80
+block, the asked bytes moved, the block written back and no commit after, so
+the 125 bytes nobody has decoded come back as they were. It refuses a mode the
+product's registry entry does not list, a brightness or speed outside the steps
+it offers, and a mode whose entry is not the same byte under every product the
+password could name. The window does not write to one of these keyboards.
 A keyboard on its 2.4 GHz dongle is a usb id of its own (`src/models_wl.rs`,
 read out of each package by `tools/re/fleet/gen_wl_ids.py`) and another
 protocol: 20-byte interrupt reports with a checksum, `src/dg.rs`. The dongle

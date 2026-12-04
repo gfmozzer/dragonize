@@ -897,7 +897,8 @@ impl Device {
                 .or_else(|| all.iter().find(|f| want(f)))
                 .or_else(|| all.first()),
         };
-        Self::open(f.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "mouse not connected"))?)
+        // keyboards come through here too, so this does not say mouse
+        Self::open(f.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no supported device connected"))?)
     }
 
     pub(crate) fn set_feature(&self, data: &[u8], size: usize) -> std::io::Result<()> {

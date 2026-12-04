@@ -135,6 +135,21 @@ pub fn read_block(d: &Device, id: u8, c: Cmd, arg: u8, n: usize) -> std::io::Res
     read(d, id, c as u8 | 0x80, arg, n)
 }
 
+/// Write a block: one `SetFeature` a packet, with the command a read adds its 0x80 to, and no
+/// answer to wait for (`AccessData` FUN_0048a580).
+pub fn write_block(d: &Device, id: u8, c: Cmd, arg: u8, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Err(std::io::Error::other("nothing to write"));
+    }
+    let packets = data.len().div_ceil(CHUNK) as u8;
+    for (index, chunk) in data.chunks(CHUNK).enumerate() {
+        d.set_feature(&packet(id, c as u8, arg, packets, index as u8, chunk), PACKET)?;
+        // the driver waits between packets, and between the read and the write of an apply
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 /// The six-byte password of the keyboard (`GetPassword` FUN_0048b5a0: command 0x82, argument 1),
 /// which is the one the registry names the product by, as `kbd::psd` reads it on the other
 /// protocol and `dg::psd` on the dongle.
@@ -179,6 +194,8 @@ pub fn entry(e: &[u8]) -> u32 {
 const LIGHT_MODE: usize = 10;
 /// Where that block's per-mode settings start: `ff ff` for the off mode, then two bytes a mode.
 const LIGHT_TABLE: usize = 56;
+/// Bytes of the Led block, which is the one the lighting lives in.
+pub const LED_BLOCK: usize = 0x80;
 /// The mode that is the lighting off, which keeps nothing of its own.
 const OFF_MODE: u8 = 0;
 /// What the colour nibble reads as on a mode set to a random colour (registry `Kbd::random`).
@@ -305,6 +322,120 @@ pub fn light(b: &[u8], names: &[(u8, &'static str)]) -> String {
         }
     }
     o
+}
+
+/// What a change to the lighting asks for. The mode is always set; the three settings are the
+/// mode's own, and the ones left out are kept as the keyboard has them.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Light {
+    pub mode: u8,
+    pub brightness: Option<u8>,
+    pub speed: Option<u8>,
+    pub colour: Option<u8>,
+}
+
+/// Where a mode's entry is under every product the password could name.
+///
+/// One password does not always name one product, and two products do not always list their
+/// modes the same way. Since an entry is found by its place in that list, the same mode number
+/// can be a different byte on one product than on the other. Reading the wrong byte prints
+/// something untrue; writing it changes a setting nobody asked for, so a write needs them all
+/// to agree.
+fn entry_agreed(models: &[&'static crate::models::Model], mode: u8) -> Option<usize> {
+    let mut found = None;
+    for m in models {
+        let names: Vec<(u8, &'static str)> =
+            m.kb?.leds.iter().map(|o| (o.hw, o.name)).collect();
+        let at = entry_of(&names, mode)?;
+        match found {
+            Some(x) if x != at => return None,
+            _ => found = Some(at),
+        }
+    }
+    found
+}
+
+/// Change the lighting of a G5 keyboard the way its own driver does: read the block, move only
+/// the bytes being changed, write the block back.
+///
+/// `CDevG5KB::ApplySetting` (FUN_0048cb20) reads the 0x80 block through vtable slot 0x64,
+/// hands it to FUN_0048c760 to overwrite the fields the app owns, and writes it back through
+/// slot 0x60, logging "Cfg(Load): " and "Cfg(Save): " around the change. It sends no commit
+/// after, so the write is the whole of it.
+///
+/// Everything is checked against the product's own registry entry before a byte is sent: a mode
+/// the keyboard does not have, a brightness or a speed outside the steps it offers, or a mode
+/// whose entry is not in the same place on every product the password could name, are all
+/// refused rather than written.
+///
+/// Returns the block as it was and as it was written, so a caller can show what moved.
+pub fn set_light(
+    d: &Device,
+    id: u8,
+    models: &[&'static crate::models::Model],
+    want: &Light,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let bad = |m: String| std::io::Error::other(m);
+    let Some(kb) = models.first().and_then(|m| m.kb) else {
+        return Err(bad("this keyboard has no lighting in the registry".into()));
+    };
+    let names = mode_names(models);
+    if !names.iter().any(|&(hw, _)| hw == want.mode) {
+        return Err(bad(format!(
+            "this keyboard has no mode {}; it has {}",
+            want.mode,
+            names.iter().map(|(hw, n)| format!("{hw} {n}")).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let wants_settings =
+        want.brightness.is_some() || want.speed.is_some() || want.colour.is_some();
+    let at = entry_agreed(models, want.mode);
+    if wants_settings {
+        if want.mode == OFF_MODE {
+            return Err(bad("the off mode keeps no brightness, speed or colour".into()));
+        }
+        let Some(_) = at else {
+            return Err(bad(format!(
+                "which byte holds mode {}'s settings depends on which of {} this keyboard is, so it is not written",
+                want.mode,
+                models.iter().map(|m| m.name).collect::<Vec<_>>().join(" or ")
+            )));
+        };
+    }
+    let step = |what: &str, v: u8, allowed: &[u8]| match allowed.contains(&v) {
+        true => Ok(()),
+        false => Err(bad(format!(
+            "{what} {v} is not one this keyboard takes; it takes {}",
+            allowed.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
+        ))),
+    };
+    if let Some(v) = want.brightness {
+        step("brightness", v, kb.light)?;
+    }
+    if let Some(v) = want.speed {
+        step("speed", v, kb.speed)?;
+    }
+    if let Some(v) = want.colour {
+        if v > 0xf {
+            return Err(bad(format!("colour {v} does not fit the nibble that holds it")));
+        }
+    }
+
+    let was = read_block(d, id, Cmd::Led, 0, LED_BLOCK)?;
+    if was.len() < LED_BLOCK {
+        return Err(bad(format!("the keyboard answered {} bytes of its {LED_BLOCK}", was.len())));
+    }
+    let mut now = was.clone();
+    now[LIGHT_MODE] = want.mode;
+    if let Some(at) = at.filter(|_| wants_settings) {
+        if let Some(v) = want.brightness {
+            now[at] = v;
+        }
+        let (speed, colour) = (now[at + 1] >> 4, now[at + 1] & 0xf);
+        now[at + 1] = want.speed.unwrap_or(speed) << 4 | want.colour.unwrap_or(colour);
+    }
+    write_block(d, id, Cmd::Led, 0, &now)?;
+    Ok((was, now))
 }
 
 /// What the entries of a Matrix block say, four bytes each: `00 <modifier bits> 00 <usage>`.
@@ -497,6 +628,77 @@ mod tests {
         assert_eq!(K686_LED[63] & 0xf, RANDOM_COLOUR);
         assert!(light(&K686_LED, &names)
             .contains("mode  3 Rainbow: brightness 4 of 4, speed 4 of 4, colour random <- on"));
+    }
+
+    /// A read is the write with 0x80 added, so the two must not be confused: sending a read's
+    /// command with a payload would be asking the keyboard to answer, and sending a write's
+    /// where a read belongs would change the block being looked at.
+    #[test]
+    fn a_write_sends_the_command_without_the_bit_a_read_adds() {
+        for c in [Cmd::Matrix, Cmd::Led, Cmd::Macro, Cmd::Game, Cmd::RgbTab, Cmd::ScreenParam] {
+            let write = packet(6, c as u8, 0, 1, 0, &[1, 2, 3]);
+            let read = packet(6, c as u8 | 0x80, 0, 1, 0, &[0, 0, 0]);
+            assert_eq!(write[1], c as u8);
+            assert_eq!(read[1], c as u8 | 0x80);
+            assert_ne!(write[1], read[1]);
+            assert_eq!(write[1] & 0x80, 0, "{c:?} is not already past 0x80");
+            assert_eq!(&write[HEAD..HEAD + 3], &[1, 2, 3], "the payload is what is written");
+        }
+    }
+
+    /// The block a write sends is the block that was read, with only the asked bytes moved.
+    ///
+    /// This is what `CDevG5KB::ApplySetting` does, and it is the whole reason writing is safe
+    /// without the rest of the 128 bytes being understood: whatever they hold comes back
+    /// untouched.
+    #[test]
+    fn a_write_moves_only_the_bytes_it_was_asked_to() {
+        let names = k686_modes();
+        let at = entry_of(&names, 3).unwrap();
+
+        // what set_light builds, with the device taken out of it
+        let apply = |want: &Light| {
+            let mut now = K686_LED;
+            now[LIGHT_MODE] = want.mode;
+            let a = entry_of(&names, want.mode).unwrap();
+            if let Some(v) = want.brightness {
+                now[a] = v;
+            }
+            let (speed, colour) = (now[a + 1] >> 4, now[a + 1] & 0xf);
+            now[a + 1] = want.speed.unwrap_or(speed) << 4 | want.colour.unwrap_or(colour);
+            now
+        };
+
+        // the speed alone keeps the colour that was there, and the other way round
+        let now = apply(&Light { mode: 3, speed: Some(1), ..Default::default() });
+        assert_eq!(now[at + 1], 0x17, "0x47 was speed 4 colour 7");
+        let now = apply(&Light { mode: 3, colour: Some(2), ..Default::default() });
+        assert_eq!(now[at + 1], 0x42);
+
+        // and nothing else in the block moves
+        let now = apply(&Light { mode: 3, brightness: Some(1), speed: Some(2), colour: Some(3) });
+        let moved: Vec<usize> = (0..LED_BLOCK).filter(|&i| K686_LED[i] != now[i]).collect();
+        assert_eq!(moved, vec![at, at + 1], "only that mode's own two bytes");
+        assert_eq!((now[at], now[at + 1]), (1, 0x23));
+    }
+
+    /// A mode's entry has to be the same byte on every product the password could name, or the
+    /// same number would change a different setting depending on which one the keyboard is.
+    #[test]
+    fn a_write_is_refused_where_the_products_put_the_entry_in_different_places() {
+        let k686 = crate::models::identify_kbds(0x258a, 0x010c, [0x03, 0x00, 0x00, 0x00, 0x01, 0x20]);
+        assert!(k686.len() > 1);
+        // these two list their modes the same way, so every mode is agreed
+        for &(hw, _) in k686_modes().iter().filter(|&&(hw, _)| hw != OFF_MODE) {
+            assert_eq!(entry_agreed(&k686, hw), entry_of(&k686_modes(), hw), "mode {hw}");
+        }
+
+        // a product whose list is missing one of the modes moves every entry after it, and the
+        // two together agree on nothing past that point
+        let one: Vec<(u8, &'static str)> = vec![(1, "a"), (2, "b"), (3, "c")];
+        let other: Vec<(u8, &'static str)> = vec![(1, "a"), (3, "c")];
+        assert_eq!(entry_of(&one, 1), entry_of(&other, 1), "before the gap");
+        assert_ne!(entry_of(&one, 3), entry_of(&other, 3), "after it");
     }
 
     /// A mode is found by its place in the product's list, not by its number.

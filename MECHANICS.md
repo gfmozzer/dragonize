@@ -112,11 +112,14 @@ the 0x208-byte report of `src/g5.rs`, where everything is a block read or
 written by one command. The descriptor says which, so the keyboard is found and
 named either way. Two blocks of a CDevG5KB keyboard are decoded, both read
 only: a Matrix block is the key table, six entries to a column of the matrix,
-and in a Led block byte 10 is the lighting mode while two bytes from byte 56,
-indexed by that same mode, hold that mode's brightness and its speed in the
-high nibble, `ff ff` being a mode that keeps neither. That mode number is the
+and in a Led block byte 10 is the lighting mode while two bytes from byte 58
+hold a mode's brightness and, in one byte, its speed in the high nibble and its
+colour in the low one. Bytes 56 and 57 are the off mode, which keeps neither.
+A mode's entry is found by its place in the product's list and not by its
+number, so a list that skips one moves every entry after it. That number is the
 `hw` of the registry's own `LedOpt`, so the effects are named from the registry
-(`identify_kbds`, and only where every model one password names agrees).
+(`identify_kbds`, and only where every model one password names agrees), and
+the colour is its colour index, `Kbd::random` being the random one.
 Writing any of it is not done, so such a keyboard is named but not configured
 and `--kbd-dump` prints its blocks with what is decoded under them.
 A keyboard on its 2.4 GHz dongle is a usb id of its own (`src/models_wl.rs`,

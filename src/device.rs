@@ -570,14 +570,17 @@ pub fn node_id(sys: &std::path::Path) -> Option<(u16, u16)> {
     Some((it.next()?, it.next()?))
 }
 
-/// The settings of a CDevG5KB keyboard are in blocks of which only the key table is decoded,
-/// on the cable as on the dongle (g5.rs, dg.rs). That one is read, so the layout can be checked
-/// against the keyboard; nothing is written until someone who owns one says it reads right.
+/// The settings of a CDevG5KB keyboard are in blocks of which the key table and the lighting
+/// are decoded, on the cable as on the dongle (g5.rs, dg.rs). Both are read, so the window
+/// shows what is on the keyboard. The lighting can be written with `--kbd-light`, which one
+/// keyboard has taken (issue #2); the window waits until more than one has.
 pub const BLOCKS_NOT_DECODED: &str =
-    "this keyboard's key table is read but not yet written back, and its lighting is in a layout \
-     that is not decoded at all. The keys the window shows are the ones the keyboard holds: if \
-     they match yours, say so on https://github.com/vitormoreiradesenvolvedor/dragonize/issues/2 \
-     and writing can be turned on. --kbd-dump prints the blocks as they are.";
+    "the window does not write to this keyboard yet. What it shows is read from the keyboard \
+     itself: its keys, and the lighting mode with that mode's brightness, speed and colour. The \
+     lighting can be set from the command line with --kbd-light, which so far one keyboard has \
+     taken; say how it goes on \
+     https://github.com/vitormoreiradesenvolvedor/dragonize/issues/2 and the window can follow. \
+     --kbd-dump prints the blocks as they are.";
 
 /// What a device on its dongle cannot do yet: the dongle keeps the settings in the layout of
 /// `CDevG5KB`, not the one `kbd.rs` reads on the cable, and that layout is not decoded.

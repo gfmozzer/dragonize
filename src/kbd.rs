@@ -1208,7 +1208,14 @@ fn g5_read(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
             matrix[k.matrix as usize] = crate::g5::entry(e);
         }
     }
-    Ok(KbConfig::new(vec![0; kb.glen as usize], matrix))
+    let mut c = KbConfig::new(vec![0; kb.glen as usize], matrix);
+    // the lighting the keyboard is showing, so the window says what is on it rather than what
+    // the saved file last held. A keyboard that does not answer this block is still worth
+    // showing for its keys, so the failure is not passed on
+    if let Ok(led) = crate::g5::read_block(d, id, crate::g5::Cmd::Led, 0, crate::g5::LED_BLOCK) {
+        crate::g5::into_config(kb, &led, &mut c);
+    }
+    Ok(c)
 }
 
 pub fn read_config(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {

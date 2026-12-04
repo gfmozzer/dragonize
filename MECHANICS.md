@@ -120,6 +120,11 @@ number, so a list that skips one moves every entry after it. That number is the
 `hw` of the registry's own `LedOpt`, so the effects are named from the registry
 (`identify_kbds`, and only where every model one password names agrees), and
 the colour is its colour index, `Kbd::random` being the random one.
+The window shows what such a keyboard is actually set to, its keys and its
+lighting both, since `read_config` reads the Led block and puts the mode and
+that mode's brightness, speed and colour where the window keeps them (the
+window holds those as places in the product's tables and in the other byte
+order, so they are converted and not copied).
 `--kbd-dump` prints its blocks with what is decoded under them, and
 `--kbd-light` sets the lighting: the mode, and that mode's own brightness,
 speed and colour. That write is the one the driver does, a read of the 0x80

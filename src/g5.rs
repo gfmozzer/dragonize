@@ -438,6 +438,45 @@ pub fn set_light(
     Ok((was, now))
 }
 
+/// The product's own modes, as a list this module can index.
+fn leds_of(kb: &crate::kbd::Kbd) -> Vec<(u8, &'static str)> {
+    kb.leds.iter().map(|o| (o.hw, o.name)).collect()
+}
+
+/// Put the lighting a keyboard answered with into the settings the window shows.
+///
+/// The window keeps a mode's brightness, speed and colour as places in the product's own tables
+/// (`Kbd::light`, `Kbd::speed`, the palette), while the keyboard answers the values themselves,
+/// so each one is looked up rather than copied. A colour of `Kbd::random` is the extra slot past
+/// the palette, which is how the window says a mode picks its own.
+pub fn into_config(kb: &crate::kbd::Kbd, b: &[u8], c: &mut crate::kbd::KbConfig) {
+    let names = leds_of(kb);
+    let at = |hw| entry_of(&names, hw);
+    let place = |t: &[u8], v: u8| t.iter().position(|&x| x == v).map(|i| i as u8);
+    for (i, l) in kb.leds.iter().enumerate() {
+        let Some(at) = at(l.hw) else { continue };
+        let (Some(&bright), Some(&packed)) = (b.get(at), b.get(at + 1)) else { continue };
+        // a value the product's table does not hold is not one of its steps, so it is left as
+        // the window had it rather than rounded to something the keyboard never reported
+        let (Some(bright), Some(speed)) = (place(kb.light, bright), place(kb.speed, packed >> 4))
+        else {
+            continue;
+        };
+        let raw = packed & 0xf;
+        let color = match raw == kb.random {
+            true => crate::kbd::COLORS as u8,
+            false => raw.min(crate::kbd::COLORS as u8 - 1),
+        };
+        c.set_light(kb, i, crate::kbd::Light { color, speed, bright });
+    }
+    if let Some(&mode) = b.get(LIGHT_MODE) {
+        if let Some(i) = kb.leds.iter().position(|l| l.hw == mode) {
+            let custom = kb.custom_hw().and_then(|hw| kb.leds.iter().position(|l| l.hw == hw));
+            c.set_mode(kb, i, custom);
+        }
+    }
+}
+
 /// What the entries of a Matrix block say, four bytes each: `00 <modifier bits> 00 <usage>`.
 ///
 /// They are in the order the HidServ keyboards answer their own table in, six to a column of
@@ -628,6 +667,34 @@ mod tests {
         assert_eq!(K686_LED[63] & 0xf, RANDOM_COLOUR);
         assert!(light(&K686_LED, &names)
             .contains("mode  3 Rainbow: brightness 4 of 4, speed 4 of 4, colour random <- on"));
+    }
+
+    /// The window keeps a mode's lighting in a different byte order than the keyboard answers
+    /// in, and as places in the product's tables rather than as the values themselves, so the
+    /// conversion is where this can quietly go wrong.
+    #[test]
+    fn the_window_shows_the_lighting_the_keyboard_answered_with() {
+        let models = crate::models::identify_kbds(0x258a, 0x010c, [0x03, 0x00, 0x00, 0x00, 0x01, 0x20]);
+        let kb = models[0].kb.unwrap();
+        let mut c = crate::kbd::KbConfig::blank(kb);
+        into_config(kb, &K686_LED, &mut c);
+
+        let place = |hw: u8| kb.leds.iter().position(|l| l.hw == hw).unwrap();
+        assert_eq!(c.mode(kb), place(3), "the mode it answered with is the one on screen");
+
+        // mode 3 is byte 62: brightness 4, speed 4, colour 7, which is this product's random
+        let l = c.light(kb, place(3));
+        assert_eq!((l.bright, l.speed), (4, 4));
+        assert_eq!(l.color, crate::kbd::COLORS as u8, "7 is Kbd::random, the slot past the palette");
+
+        // the two modes the keyboard holds something else for
+        assert_eq!(c.light(kb, place(12)).bright, 3, "byte 80 of its block");
+        assert_eq!(c.light(kb, place(13)).speed, 0, "byte 83 of its block");
+
+        // and the one after the gap, which is the entry the number alone would miss
+        assert_eq!(entry_of(&leds_of(kb), 21), Some(94));
+        let l = c.light(kb, place(21));
+        assert_eq!((l.bright, l.speed), (4, 4), "not the 07 that byte 98 holds");
     }
 
     /// A read is the write with 0x80 added, so the two must not be confused: sending a read's

@@ -114,8 +114,11 @@ named either way. Two blocks of a CDevG5KB keyboard are decoded, both read
 only: a Matrix block is the key table, six entries to a column of the matrix,
 and in a Led block byte 10 is the lighting mode while two bytes from byte 56,
 indexed by that same mode, hold that mode's brightness and its speed in the
-high nibble. Writing any of it is not done, so such a keyboard is named but not
-configured and `--kbd-dump` prints its blocks with what is decoded under them.
+high nibble, `ff ff` being a mode that keeps neither. That mode number is the
+`hw` of the registry's own `LedOpt`, so the effects are named from the registry
+(`identify_kbds`, and only where every model one password names agrees).
+Writing any of it is not done, so such a keyboard is named but not configured
+and `--kbd-dump` prints its blocks with what is decoded under them.
 A keyboard on its 2.4 GHz dongle is a usb id of its own (`src/models_wl.rs`,
 read out of each package by `tools/re/fleet/gen_wl_ids.py`) and another
 protocol: 20-byte interrupt reports with a checksum, `src/dg.rs`. The dongle

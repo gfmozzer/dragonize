@@ -572,7 +572,53 @@ pub fn probe(d: &Device) -> String {
             s += "\n";
         }
     }
-    s += "Nothing above wrote a setting to the mouse.\n";
+    // the first thing reading the settings does is a flash read, and the length it asks for is
+    // the one thing the six ways above never varied: they all asked for ten. A mouse that
+    // refuses ten may still answer a shorter one (issue #9).
+    let z = Sizes::of(d, true);
+    s += &format!(
+        "\nflash reads of every length, on feature report 8 at {} bytes (this mouse carries {} of data)\n",
+        z.out,
+        z.data()
+    );
+    for len in 1..=10u8 {
+        let mut p = packet(8, 0, &[], len);
+        if z.out < p.len() {
+            p[z.out - 1] = chk(&p[..z.out - 1]);
+        }
+        let sent = &p[..z.out.min(p.len())];
+        while matches!(d.read_report(0), Ok(Some(_))) {}
+        if let Err(e) = d.set_feature(sent, sent.len()) {
+            s += &format!("  len {len:>2}: send failed: {e}\n");
+            continue;
+        }
+        let t = std::time::Instant::now();
+        let mut got = None;
+        while t.elapsed() < std::time::Duration::from_millis(500) && got.is_none() {
+            match d.read_report(100) {
+                Ok(Some(b)) if b.first() == Some(&9) => got = Some(b),
+                Ok(_) => continue,
+                Err(e) => {
+                    s += &format!("  len {len:>2}: read failed: {e}\n");
+                    break;
+                }
+            }
+        }
+        match got {
+            Some(r) => {
+                let status = r.get(2).copied().unwrap_or(0xff);
+                let verdict = match status {
+                    0 => "answered",
+                    1 => "refused",
+                    _ => "unknown",
+                };
+                s += &format!("  len {len:>2}: {verdict} (byte 2 = {status}), {}\n", hex(&r));
+            }
+            None => s += &format!("  len {len:>2}: nothing\n"),
+        }
+    }
+
+    s += "\nNothing above wrote a setting to the mouse.\n";
     s
 }
 

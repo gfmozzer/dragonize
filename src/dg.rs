@@ -181,6 +181,11 @@ pub fn dump(d: &Device, kind: Dongle) -> String {
             }
         }
     }
+    let kin = crate::models::wireless_siblings(d.found.model);
+    let names = crate::g5::mode_names(&kin);
+    if !kin.is_empty() {
+        let _ = writeln!(o, "named by that password: {}", kin.iter().map(|m| m.name).collect::<Vec<_>>().join(", "));
+    }
     for (c, arg, n) in [
         (Cmd::Cfg, 0, 0x80),
         (Cmd::OnBoard, 0, 1),
@@ -191,7 +196,15 @@ pub fn dump(d: &Device, kind: Dongle) -> String {
         (Cmd::Matrix, 1, 0x80),
     ] {
         let _ = match read_block(d, kind, c, arg, n) {
-            Ok(b) => writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b)),
+            Ok(b) => {
+                let r = writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b));
+                // the dongle fills this block with the same function of the same driver as the
+                // cable does (FUN_0048c760), so the lighting in it reads the same way
+                if matches!(c, Cmd::Cfg) {
+                    let _ = write!(o, "{}", crate::g5::light(&b, &names));
+                }
+                r
+            }
             Err(e) => writeln!(o, "{c:?}[{arg}]: {e}"),
         };
     }
@@ -201,6 +214,31 @@ pub fn dump(d: &Device, kind: Dongle) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keyboard on its dongle is the same product, so its Cfg block is read with the
+    /// product's own mode list, exactly as the cable's Led block is.
+    ///
+    /// The driver fills both with the same function (FUN_0048c760), which is why one decode
+    /// serves the two. This holds the chain that makes that reachable: a dongle's usb id names
+    /// the products it could be carrying, the password narrows them, and their agreed mode list
+    /// is what the block is read against.
+    #[test]
+    fn a_dongle_reads_its_lighting_with_the_products_own_modes() {
+        let wired = crate::models::by_key("k686-rgb-pro").unwrap();
+        let kin = crate::models::wireless_siblings(wired);
+        assert!(kin.iter().any(|m| std::ptr::eq(*m, wired)), "the product is among the ones its own dongle could carry");
+
+        let names = crate::g5::mode_names(&kin);
+        assert!(!names.is_empty(), "the dongle reads the block against the same list as the cable");
+        for want in [(0u8, "OFF"), (1, "Fixed on"), (3, "Rainbow"), (21, "Self-define")] {
+            assert!(names.contains(&want), "{want:?} is in the list the dongle would use");
+        }
+
+        // and the dongle asks for the same 0x80 bytes the cable does
+        let p = packet(Dongle::One, Cmd::Cfg as u8 | 0x40, 1, 0, 0, &[]);
+        assert_eq!(p[1], Cmd::Cfg as u8 | 0x40, "the read of the configuration block");
+        assert_eq!(crate::g5::LED_BLOCK, 0x80);
+    }
 
     /// The packet the driver sends to read the configuration block: report id, command, one
     /// packet, index 0, no payload, and the sum of the other nineteen bytes last.

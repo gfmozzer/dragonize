@@ -136,9 +136,12 @@ password could name. The window does not write to one of these keyboards.
 A keyboard on its 2.4 GHz dongle is a usb id of its own (`src/models_wl.rs`,
 read out of each package by `tools/re/fleet/gen_wl_ids.py`) and another
 protocol: 20-byte interrupt reports with a checksum, `src/dg.rs`. The dongle
-answers the same password, so the same registry entry names the product; what
-the blocks it serves hold is not decoded, so a device found there is named but
-not configured, and `--dongle-dump` prints the blocks as they come.
+answers the same password, so the same registry entry names the product. Its
+blocks are the ones of the cable: the driver fills the dongle's Cfg block with
+the same function as the cable's Led block, so a keyboard on its dongle has its
+keys and its lighting read the same way and shown in the window, and
+`--dongle-dump` decodes the lighting under that block. Nothing is written over
+a dongle; a mouse on one is still named but not configured.
 Which hidraw node a device is configured through is decided by reading its
 report descriptor (`src/hid.rs`), as the drivers decide it from HIDP_CAPS:
 the reports the protocol needs, declared as the reports they are, and the

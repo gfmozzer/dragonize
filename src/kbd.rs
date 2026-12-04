@@ -1218,9 +1218,29 @@ fn g5_read(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
     Ok(c)
 }
 
+/// A keyboard on its 2.4 GHz dongle, which carries the blocks of the cable over the packets of
+/// `dg.rs`. The driver fills its Cfg block with the same function as the cable's Led block
+/// (FUN_0048c760), so the lighting reads the same way, and its Matrix block is laid out as the
+/// cable's is.
+fn dg_read(d: &Device, kb: &Kbd, kind: crate::dg::Dongle) -> std::io::Result<KbConfig> {
+    let b = crate::dg::read_block(d, kind, crate::dg::Cmd::Matrix, 0, 0x80)?;
+    let mut matrix = vec![u32::MAX; MATRIX];
+    for k in kb.keys {
+        let i = 4 * k.matrix as usize;
+        if let Some(e) = b.get(i..i + 4) {
+            matrix[k.matrix as usize] = crate::g5::entry(e);
+        }
+    }
+    let mut c = KbConfig::new(vec![0; kb.glen as usize], matrix);
+    if let Ok(cfg) = crate::dg::read_block(d, kind, crate::dg::Cmd::Cfg, 0, crate::g5::LED_BLOCK) {
+        crate::g5::into_config(kb, &cfg, &mut c);
+    }
+    Ok(c)
+}
+
 pub fn read_config(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
-    if d.found.dongle().is_some() {
-        return Err(std::io::Error::other(crate::device::DONGLE_NOT_DECODED));
+    if let Some(kind) = d.found.dongle() {
+        return dg_read(d, kb, kind);
     }
     // a CDevG5KB keyboard keeps its settings in the blocks of g5.rs. Only one of them is
     // decoded, the key table, and that one is read so the layout can be checked against the
@@ -1262,7 +1282,7 @@ pub fn read_config(d: &Device, kb: &Kbd) -> std::io::Result<KbConfig> {
 /// Writes what changed (matrix, colour table, general block, in the drivers' order).
 pub fn write_config(d: &Device, kb: &Kbd, new: &KbConfig, current: &KbConfig, palettes: &[[u32; COLORS]]) -> std::io::Result<()> {
     if d.found.dongle().is_some() {
-        return Err(std::io::Error::other(crate::device::DONGLE_NOT_DECODED));
+        return Err(std::io::Error::other(crate::device::DONGLE_READ_ONLY));
     }
     if d.found.g5().is_some() {
         return Err(std::io::Error::other(crate::device::BLOCKS_NOT_DECODED));

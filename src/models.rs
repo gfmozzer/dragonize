@@ -214,6 +214,21 @@ pub fn identify_wireless(vid: u16, pid: u16, psd: [u8; 6]) -> Vec<&'static Model
     wireless_models(vid, pid).into_iter().filter(|m| m.kb.is_some_and(|k| k.psd == psd)).collect()
 }
 
+/// Every product a dongle showing this one's id could be carrying, this one included.
+///
+/// The scan already matches a dongle to a product by password and offers one of each it could
+/// be, so a device in hand names one. Which others answer the same password still matters:
+/// what their blocks mean depends on the product's own lists, so a block is only read the same
+/// way by all of them where they agree.
+pub fn wireless_siblings(m: &'static Model) -> Vec<&'static Model> {
+    let Some(psd) = m.kb.map(|k| k.psd) else { return Vec::new() };
+    WIRELESS_IDS
+        .iter()
+        .find(|(k, ..)| *k == m.key)
+        .map(|&(_, vid, pid)| identify_wireless(vid, pid, psd))
+        .unwrap_or_default()
+}
+
 impl Model {
     pub fn is_m801(&self) -> bool {
         self.key == M801

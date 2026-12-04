@@ -400,8 +400,10 @@ fn main() {
                 }
                 print!("{}", g5::light(&now, &g5::mode_names(&models)));
             }
+            // a refusal and a keyboard that did not answer both end here, and neither changed
+            // anything, so say that before the reason rather than leaving it to be guessed
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("nothing was written: {e}");
                 std::process::exit(1);
             }
         }

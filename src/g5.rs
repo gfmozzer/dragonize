@@ -392,7 +392,10 @@ pub fn set_light(
     let at = entry_agreed(models, want.mode);
     if wants_settings {
         if want.mode == OFF_MODE {
-            return Err(bad("the off mode keeps no brightness, speed or colour".into()));
+            return Err(bad(format!(
+                "the off mode keeps no brightness, speed or colour of its own, so there is \
+                 nothing there to set; --kbd-light {OFF_MODE} on its own turns the lighting off"
+            )));
         }
         let Some(_) = at else {
             return Err(bad(format!(

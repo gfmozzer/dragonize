@@ -582,10 +582,18 @@ pub const BLOCKS_NOT_DECODED: &str =
      https://github.com/vitormoreiradesenvolvedor/dragonize/issues/2 and the window can follow. \
      --kbd-dump prints the blocks as they are.";
 
-/// What a device on its dongle cannot do yet: the dongle keeps the settings in the layout of
-/// `CDevG5KB`, not the one `kbd.rs` reads on the cable, and that layout is not decoded.
+/// What a mouse on its dongle cannot do yet: the dongle keeps the settings in the layout of
+/// `CDevG5KB`, not the one the cable answers, and for a mouse that layout is not decoded.
 pub const DONGLE_NOT_DECODED: &str =
     "on its 2.4 GHz dongle the settings are in a layout that is not decoded yet, so use the cable (--dongle-dump)";
+
+/// A keyboard on its dongle: its blocks are the ones of the cable, carried by `dg.rs`, so its
+/// keys and its lighting are read. Writing over the dongle is not done, and the lighting a
+/// cable can set is set over the cable.
+pub const DONGLE_READ_ONLY: &str =
+    "the settings shown are read from the keyboard over its 2.4 GHz dongle, but nothing is \
+     written back over it yet. Plug the keyboard in with its cable to change them, or set its \
+     lighting with --kbd-light. --dongle-dump prints the blocks as they come.";
 
 /// A plugged supported mouse: its configuration interface and USB device.
 #[derive(Clone, Debug)]

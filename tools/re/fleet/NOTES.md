@@ -266,11 +266,13 @@ dongle); `fleet/gen_wl_ids.py` reads it out of every keyboard package into `src/
   0x0a / 0x4a OnBoard (1 byte). The combo dongle answers its own on report 0x15: 5 and 0x15 are the
   password of its keyboard and of its mouse (the six bytes `kbd::psd` reads on the cable, so the same
   registry entry names the product), 7 is `bOnline[2]`, which of the two is there (FUN_0040c1f0).
-- **Not decoded**: what those blocks hold. The dongle serialises the settings the way
-  `CDevG5KB::ApplySetting` (FUN_0048cb20) does, filling the 0x80-byte Cfg block in FUN_0048c760 from
-  the app's own model, which is not the ProAddr / KeyAddr layout of the cable. `dragonize --dongle-dump`
-  prints every block as it comes so it can be decoded against a keyboard whose settings are known;
-  until then a device on its dongle is found and named but not configured.
+- The dongle serialises the settings the way `CDevG5KB::ApplySetting` (FUN_0048cb20) does, filling
+  the 0x80-byte Cfg block in FUN_0048c760 from the app's own model, which is not the ProAddr /
+  KeyAddr layout of the cable. Since it is the same function and the same block, the lighting
+  decoded for the cable reads a dongle's Cfg block unchanged: byte 10 the mode, and from byte 58
+  two bytes a mode of the product's list. `dragonize --dongle-dump` decodes it and prints every
+  block as it comes. Nothing is written over a dongle. Not confirmed on hardware: nobody in the
+  issues has one, so this follows from the driver and from the cable it was checked against.
 - Generator: `fleet/gen_kbd.py OUT.json` (Cfg.ini [KEY] K lines or Dev/kb/KB.ini, keyimg.png, protocol
   constants found in the exe by byte patterns) -> `gen_models.py --kbd` (photos scaled to 650x300,
   256 colours, assets/vendor/kbd). 97 keyboards (3 entries without PSD skipped).

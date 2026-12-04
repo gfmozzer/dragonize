@@ -180,6 +180,32 @@ const LIGHT_MODE: usize = 10;
 /// Where that block's per-mode settings start, two bytes a mode.
 const LIGHT_TABLE: usize = 56;
 
+/// What the registry calls each lighting mode of this keyboard.
+///
+/// A password does not always name one product: the K686-RGB-PRO and the K688-RGB-PRO both
+/// answer `03 00 00 00 01 20`. So a mode is named only where every model the password could
+/// name calls it the same thing, and the rest are left as numbers.
+pub fn mode_names(models: &[&'static crate::models::Model]) -> Vec<(u8, &'static str)> {
+    let tables: Vec<_> = models.iter().filter_map(|m| m.kb.map(|k| k.leds)).collect();
+    let Some(first) = tables.first() else { return Vec::new() };
+    first
+        .iter()
+        .filter(|o| tables.iter().all(|t| t.iter().any(|x| x.hw == o.hw && x.name == o.name)))
+        .map(|o| (o.hw, o.name))
+        .collect()
+}
+
+/// A setting as the block holds it. 0xff is what an entry holds when its mode keeps none, which
+/// is how the off mode reads, and a value past the four steps the keyboard offers is printed as
+/// it stands rather than dressed up as one of them.
+fn step(v: u8) -> String {
+    match v {
+        0xff => "none".into(),
+        0..=4 => format!("{v} of 4"),
+        _ => format!("{v}, which is past the four steps"),
+    }
+}
+
 /// What the Led block says about the lighting: which mode is on, and what each mode keeps for
 /// itself.
 ///
@@ -193,28 +219,73 @@ const LIGHT_TABLE: usize = 56;
 /// speed down moved byte 63 through 0x47, 0x37, 0x27, 0x17, 0x07, so the speed is the high
 /// nibble. The low nibble belongs to the mode rather than the speed: it is 7 for some modes and
 /// 4 for others and never moved while the speed did.
-pub fn light(b: &[u8]) -> String {
+///
+/// The mode number is the `hw` of the registry's own lighting modes. He then named six of them
+/// off the keyboard and all six matched what the registry already held for that product, off
+/// 0, fixed on 1, respire 2, rainbow 3, flash away 4, ripples shining 7, so the modes are named
+/// here from the registry rather than guessed. The entry of the off mode is `ff ff`, which is no
+/// brightness and no speed rather than 255 and 15.
+pub fn light(b: &[u8], names: &[(u8, &'static str)]) -> String {
     use std::fmt::Write;
     let Some(&mode) = b.get(LIGHT_MODE) else {
         return String::new();
     };
-    let mut o = format!("  lighting: mode {mode}");
-    let at = LIGHT_TABLE + 2 * mode as usize;
-    match (b.get(at), b.get(at + 1)) {
-        (Some(bright), Some(speed)) => {
-            let _ = writeln!(o, ", brightness {bright} of 4, speed {} of 4", speed >> 4);
+    let named = |m: u8| names.iter().find(|(hw, _)| *hw == m).map(|(_, n)| *n);
+    let entry = |m: u8| {
+        let at = LIGHT_TABLE + 2 * m as usize;
+        match (b.get(at), b.get(at + 1)) {
+            (Some(&bright), Some(&speed)) => Some((bright, speed)),
+            _ => None,
         }
-        _ => {
+    };
+
+    let mut o = format!("  lighting: mode {mode}");
+    if let Some(n) = named(mode) {
+        let _ = write!(o, " ({n})");
+    }
+    match entry(mode) {
+        Some((bright, speed)) if (bright, speed) == (0xff, 0xff) => {
+            let _ = writeln!(o, ", which keeps no brightness or speed of its own");
+        }
+        Some((bright, speed)) => {
+            let _ = writeln!(o, ", brightness {}, speed {}", step(bright), step(speed >> 4));
+        }
+        None => {
             let _ = writeln!(o, ", which the block has no entry for");
             return o;
         }
     }
+
+    // where the registry knows this keyboard's modes, only those are modes: the table has more
+    // slots than any keyboard has effects, and what sits in the rest is not a setting
+    let modes: Vec<u8> = match names.is_empty() {
+        false => {
+            let mut m: Vec<u8> = names.iter().map(|(hw, _)| *hw).collect();
+            m.sort_unstable();
+            m
+        }
+        // the block closes with 5a a5, which is not a mode
+        true => (0..((b.len().saturating_sub(2 + LIGHT_TABLE)) / 2) as u8).collect(),
+    };
     let _ = writeln!(o, "  every mode's own settings, from byte {LIGHT_TABLE}:");
-    // the block closes with 5a a5, which is not a mode
-    let end = b.len().saturating_sub(2);
-    for (i, e) in b[LIGHT_TABLE..end].chunks_exact(2).enumerate() {
-        let here = if i as u8 == mode { " <- on" } else { "" };
-        let _ = writeln!(o, "    mode {i:2}: brightness {}, speed {}, low nibble {}{here}", e[0], e[1] >> 4, e[1] & 0xf);
+    for m in modes {
+        let Some((bright, speed)) = entry(m) else { continue };
+        let here = if m == mode { " <- on" } else { "" };
+        let name = named(m).map(|n| format!(" {n}")).unwrap_or_default();
+        match (bright, speed) {
+            (0xff, 0xff) => {
+                let _ = writeln!(o, "    mode {m:2}{name}: no settings of its own{here}");
+            }
+            _ => {
+                let _ = writeln!(
+                    o,
+                    "    mode {m:2}{name}: brightness {}, speed {}, low nibble {}{here}",
+                    step(bright),
+                    step(speed >> 4),
+                    speed & 0xf
+                );
+            }
+        }
     }
     o
 }
@@ -252,9 +323,19 @@ pub fn dump(d: &Device) -> String {
         return "this keyboard does not speak the CDevG5KB protocol\n".into();
     };
     let _ = writeln!(o, "CDevG5KB: report id {id}");
+    let mut names = Vec::new();
     match psd(d) {
         Some(p) => {
             let _ = writeln!(o, "password: {}", hex(&p));
+            let kbds = crate::models::identify_kbds(d.found.model.vid, d.found.model.pid, p);
+            names = mode_names(&kbds);
+            if !kbds.is_empty() {
+                let _ = writeln!(
+                    o,
+                    "named by that password: {}",
+                    kbds.iter().map(|m| m.name).collect::<Vec<_>>().join(", ")
+                );
+            }
         }
         None => {
             let _ = writeln!(o, "password: no answer");
@@ -280,7 +361,7 @@ pub fn dump(d: &Device) -> String {
                 let _ = writeln!(o, "{c:?}[{arg}] answered with: {}", h.join(" | "));
                 let _ = writeln!(o, "{c:?}[{arg}] {n} bytes: {}", hex(&b));
                 if matches!(c, Cmd::Led) {
-                    let _ = write!(o, "{}", light(&b));
+                    let _ = write!(o, "{}", light(&b, &names));
                 }
                 if matches!(c, Cmd::Matrix) && arg == 0 {
                     let _ = write!(o, "{}", matrix(&b));
@@ -344,6 +425,16 @@ mod tests {
     /// The Led block of the K686-PRO-SE in issue #2, as it answered with the lighting at full
     /// brightness and full speed. Its reporter then stepped each one down four times, dumping
     /// after every press, and exactly one byte moved each time.
+    /// Its six modes, as the registry names them.
+    const K686_MODES: &[(u8, &str)] = &[
+        (0, "OFF"),
+        (1, "Fixed on"),
+        (2, "Respire"),
+        (3, "Rainbow"),
+        (4, "Flash away"),
+        (7, "Ripples shining"),
+    ];
+
     const K686_LED: [u8; 0x80] = [
         0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x07, 0x00, 0x03, 0x20,
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x04, 0x00, 0xff,
@@ -375,14 +466,14 @@ mod tests {
         for (presses, want) in [(1, 3), (2, 2), (3, 1), (4, 0)] {
             let mut b = K686_LED;
             b[62] = 4 - presses;
-            assert!(light(&b).contains(&format!("brightness {want} of 4")));
+            assert!(light(&b, K686_MODES).contains(&format!("brightness {want} of 4")));
         }
 
         // stepping the speed down moved only the high nibble of byte 63
         for (raw, want) in [(0x37u8, 3), (0x27, 2), (0x17, 1), (0x07, 0)] {
             let mut b = K686_LED;
             b[63] = raw;
-            let out = light(&b);
+            let out = light(&b, K686_MODES);
             assert!(out.contains(&format!("speed {want} of 4")));
             assert!(out.contains("brightness 4 of 4"), "the brightness did not move with it");
         }
@@ -391,7 +482,44 @@ mod tests {
         assert_eq!(K686_LED[63] & 0xf, 7);
         assert_eq!(K686_LED[103] & 0xf, 4);
 
-        assert!(light(&K686_LED).contains("mode  3: brightness 4, speed 4, low nibble 7 <- on"));
+        assert!(light(&K686_LED, K686_MODES)
+            .contains("mode  3 Rainbow: brightness 4 of 4, speed 4 of 4, low nibble 7 <- on"));
+    }
+
+    /// The six modes its reporter named off the keyboard, in his own words.
+    ///
+    /// He pressed Fn and Insert to step through the effects and said what each one was. Every
+    /// one of them landed on the number the registry already held for that product, which is
+    /// what lets the modes be named from the registry instead of guessed.
+    #[test]
+    fn a_mode_number_is_the_registrys_own_number_for_that_effect() {
+        let k686 = crate::models::identify_kbds(0x258a, 0x010c, [0x03, 0x00, 0x00, 0x00, 0x01, 0x20]);
+        assert!(k686.len() > 1, "that password names more than one product");
+        let names = mode_names(&k686);
+        for (hw, said) in [
+            (0, "OFF"),
+            (1, "Fixed on"),
+            (2, "Respire"),
+            (3, "Rainbow"),
+            (4, "Flash away"),
+            (7, "Ripples shining"),
+        ] {
+            assert_eq!(names.iter().find(|(m, _)| *m == hw).map(|(_, n)| *n), Some(said));
+        }
+    }
+
+    /// The off mode keeps `ff ff`, which is no settings rather than brightness 255 and speed 15.
+    #[test]
+    fn the_off_mode_keeps_no_brightness_of_its_own() {
+        let mut b = K686_LED;
+        b[LIGHT_MODE] = 0;
+        assert_eq!((b[56], b[57]), (0xff, 0xff));
+        let out = light(&b, K686_MODES);
+        assert!(out.contains("mode 0 (OFF), which keeps no brightness or speed of its own"), "{out}");
+        assert!(!out.contains("255"), "{out}");
+
+        // the slots past the modes the registry knows are not modes, so they are not listed
+        assert!(!out.contains("mode 30"), "{out}");
     }
 
     #[test]

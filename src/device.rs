@@ -926,6 +926,16 @@ impl Device {
         if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(buf) }
     }
 
+    /// Read a feature report and retain the length actually returned by hidraw.
+    pub(crate) fn get_feature_sized(&self, id: u8, size: usize) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; size];
+        buf[0] = id;
+        let n = unsafe { libc::ioctl(self.f.as_raw_fd(), ioc(0x07, size) as _, buf.as_mut_ptr()) };
+        if n < 0 { return Err(std::io::Error::last_os_error()); }
+        buf.truncate(n as usize);
+        Ok(buf)
+    }
+
     /// An output report through write(2) (CompX mice, compx.rs).
     pub(crate) fn write_report(&self, data: &[u8]) -> std::io::Result<()> {
         use std::io::Write;

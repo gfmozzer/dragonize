@@ -95,6 +95,39 @@ fn read_block(d: &Device, c: u8, n: usize) -> std::io::Result<Option<Vec<u8>>> {
     Ok(if r[1] == c { Some(r[8..8 + n].to_vec()) } else { None })
 }
 
+fn m811_matrix_response(report: &[u8], command: u8) -> std::io::Result<Vec<u8>> {
+    if report.len() < 8 + MATRIX || report[0] != 8 || report[1] != command
+        || report[8..8 + MATRIX].iter().all(|&b| b == 0)
+    {
+        return Err(std::io::Error::other("invalid M811 button matrix response; local profiles preserved"));
+    }
+    Ok(report[8..8 + MATRIX].to_vec())
+}
+
+fn read_m811_matrix(d: &Device, mode: usize) -> std::io::Result<Vec<u8>> {
+    let command = mode_cmd(mode, 2);
+    cmd(d, command)?;
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    m811_matrix_response(&d.get_feature_sized(8, 520)?, command)
+}
+
+fn m811_general_response(report: &[u8], command: u8) -> std::io::Result<Vec<u8>> {
+    if report.len() < 8 + GENERAL24 || report[0] != 8 || report[1] != command
+        || report[8] != 100 || report[9] != 0x17
+    {
+        return Err(std::io::Error::other("invalid M811 settings response; local profiles preserved"));
+    }
+    Ok(report[8..8 + GENERAL24].to_vec())
+}
+
+fn m811_mode(pid: u16) -> std::io::Result<usize> {
+    match pid {
+        0x002e => Ok(0),
+        0x002f => Ok(1),
+        _ => Err(std::io::Error::other("unknown M811 connection; local profiles preserved")),
+    }
+}
+
 fn write_block(d: &Device, c: u8, len: u8, data: &[u8]) -> std::io::Result<()> {
     let id = if by24g(d.found.model) { 8 } else { 4 };
     let mut pkt = vec![id, c, 0, len, 0, 0, 0, 0];
@@ -261,14 +294,30 @@ pub fn read_config(d: &Device) -> std::io::Result<DeviceConfig> {
     if s8801(model) {
         return s8801_read(d);
     }
+    if model.key == "m811-rgb-pro-m811w" {
+        let pid = std::fs::read_to_string(d.found.usb.join("idProduct"))?;
+        let pid = u16::from_str_radix(pid.trim(), 16)
+            .map_err(|_| std::io::Error::other("invalid M811 USB id; local profiles preserved"))?;
+        let mode = m811_mode(pid)?;
+        let command = mode_cmd(mode, 1);
+        cmd(d, command)?;
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let general = m811_general_response(&d.get_feature_sized(8, 520)?, command)?;
+        let matrix = read_m811_matrix(d, mode)?;
+        let profile = decode(model, &general, &matrix);
+        return Ok(DeviceConfig { active: 0, profiles: vec![profile; 5], macros: vec![[0u8; MACRO_SLOT]; MACRO_SLOTS] });
+    }
     let mut profiles = Vec::new();
     for p in 0..5 {
         // the UI has five profiles; the ones past the mouse's modes stay local
         let mode = mode_of(d, p.min(model.modes.max(1) as usize - 1));
         let general = read_block(d, mode_cmd(mode, 1), general_len(model))?
             .ok_or_else(|| std::io::Error::other(format!("no reply reading mode {}", mode + 1)))?;
-        // (BY24G drivers never read the matrix back)
-        let matrix = if by24g(model) { None } else { read_block(d, mode_cmd(mode, 2), MATRIX)? }.unwrap_or_else(|| defaults(model));
+        let matrix = if by24g(model) {
+            defaults(model)
+        } else {
+            read_block(d, mode_cmd(mode, 2), MATRIX)?.unwrap_or_else(|| defaults(model))
+        };
         profiles.push(decode(model, &general, &matrix));
     }
     Ok(DeviceConfig { active: 0, profiles, macros: vec![[0u8; MACRO_SLOT]; MACRO_SLOTS] })
@@ -676,6 +725,38 @@ fn decode_std(b: [u8; 4]) -> Option<Func> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m811_matrix_validates_header_length_and_preserves_unknown_bytes() {
+        assert_eq!(m811_mode(0x002e).unwrap(), 0);
+        assert_eq!(m811_mode(0x002f).unwrap(), 1);
+        assert!(m811_mode(0x1234).is_err());
+        let mut general = vec![0u8; 8 + GENERAL24];
+        general[0] = 8;
+        general[1] = 0x21;
+        general[8] = 100;
+        general[9] = 0x17;
+        assert!(m811_general_response(&general, 0x21).is_ok());
+        assert!(m811_general_response(&general[..10], 0x21).is_err());
+        assert!(m811_general_response(&general, 0x11).is_err());
+        general[9] = 0x13;
+        assert!(m811_general_response(&general, 0x21).is_err());
+        let mut report = vec![0u8; 88];
+        report[0] = 8;
+        report[1] = 0x22;
+        report[8..12].copy_from_slice(&[0x21, 0x03, 0x15, 0]);
+        report[84..88].copy_from_slice(&[0xfe, 1, 2, 3]);
+        let matrix = m811_matrix_response(&report, 0x22).unwrap();
+        assert_eq!(&matrix[..4], &[0x21, 0x03, 0x15, 0]);
+        assert_eq!(&matrix[76..80], &[0xfe, 1, 2, 3]);
+        assert!(m811_matrix_response(&report[..87], 0x22).is_err());
+        assert!(m811_matrix_response(&report, 0x12).is_err());
+        report[0] = 0;
+        assert!(m811_matrix_response(&report, 0x22).is_err());
+        report[0] = 8;
+        report[8..].fill(0);
+        assert!(m811_matrix_response(&report, 0x22).is_err());
+    }
 
     #[test]
     fn s8832_general_decodes() {

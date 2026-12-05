@@ -715,7 +715,9 @@ impl State {
         match Device::open(&f).and_then(|d| read_config(&d).map(|c| (d, c))) {
             Ok((d, cfg)) => {
                 // xyui mice report nothing: the UI's profiles stay what Apply sends
-                if !f.model.write_only() {
+                // M811 has one live configuration with no reliable local profile identity.
+                // Keep all local profiles and macros; the device snapshot remains available.
+                if !f.model.write_only() && f.model.key != "m811-rgb-pro-m811w" {
                     self.macros = macros_from_device(&cfg, &self.macros);
                     for (i, dp) in cfg.profiles.iter().enumerate() {
                         // block 1 holds a copy of the selected profile: profile 1 stays as saved

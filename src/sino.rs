@@ -41,6 +41,18 @@ const GENERAL24: usize = 0x92;
 const MATRIX: usize = 0x50;
 const STAGES: usize = 5;
 
+/// Read-only lighting snapshot from the validated M811 general block.
+pub fn m811_lighting(image: &[u8]) -> Option<(u8, u8, [[u8; 3]; 5])> {
+    if image.len() < GENERAL24 || image[0] != 100 || image[1] != 0x17 {
+        return None;
+    }
+    let mut colors = [[0u8; 3]; 5];
+    for (i, color) in colors.iter_mut().enumerate() {
+        color.copy_from_slice(&image[0x25 + i * 3..0x28 + i * 3]);
+    }
+    Some((image[0x3d], image[0x3e], colors))
+}
+
 /// polling code (RATE1-4 = 125/250/500/1000 Hz) <-> report interval in ms
 fn rate_to_ms(code: u8) -> u8 {
     match code & 0xf {
@@ -777,6 +789,20 @@ fn decode_std(b: [u8; 4]) -> Option<Func> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m811_lighting_reads_only_valid_general_block() {
+        let mut image = vec![0; GENERAL24];
+        assert!(m811_lighting(&image).is_none());
+        image[0] = 100;
+        image[1] = 0x17;
+        image[0x3d] = 1;
+        image[0x3e] = 0x12;
+        image[0x25..0x28].copy_from_slice(&[255, 0, 0]);
+        let (effect, setting, colors) = m811_lighting(&image).unwrap();
+        assert_eq!((effect, setting, colors[0]), (1, 0x12, [255, 0, 0]));
+        assert!(m811_lighting(&image[..30]).is_none());
+    }
 
     #[test]
     fn m811_copy_paste_and_media_roundtrip() {

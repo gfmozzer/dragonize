@@ -160,6 +160,19 @@ const ROWS: usize = 11;
 fn func_rect(i: usize) -> Rect {
     Rect::new(336, 202 + 28 * i as i32, 141, 18)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ButtonComparison { Same, Different, Unavailable }
+
+/// Compare wire bytes, keeping unsupported functions and missing slots distinct from matches.
+fn m811_button_comparison(local: &Func, snapshot: Option<&[[u8; 4]]>, slot: usize) -> ButtonComparison {
+    let Some(raw) = snapshot.and_then(|buttons| buttons.get(slot)) else { return ButtonComparison::Unavailable };
+    if crate::device::encode_func(local).is_some_and(|bytes| bytes == *raw) {
+        ButtonComparison::Same
+    } else {
+        ButtonComparison::Different
+    }
+}
 fn profile_rect(i: usize) -> Rect {
     Rect::new(110 + 120 * i as i32, 525, 83, 19)
 }
@@ -1642,6 +1655,9 @@ impl State {
         // more buttons than rows (side keypads): the list scrolls with the wheel
         let n = model.slot_count();
         let rows = n.min(ROWS);
+        let is_m811 = model.key == "m811-rgb-pro-m811w";
+        let snapshot = if is_m811 { self.device.as_ref().and_then(|(_, c)| c.profiles.first()).map(|p| p.buttons.clone()) } else { None };
+        let mut comparison_detail = None;
         if n > ROWS {
             let list = Rect::new(310, 200, 170, 28 * ROWS as i32);
             let w = self.wheel(0, list);
@@ -1662,12 +1678,33 @@ impl State {
             p.img(if hot { "btn_func_hover" } else { "btn_func" }, r.x - 2, r.y - 2);
             let label = self.func_label(s, &self.profiles[self.cur].buttons[i]);
             p.label_fit(r, &label, &T_FUNC, r.x + r.w - 3);
+            if is_m811 {
+                let comparison = m811_button_comparison(&self.profiles[self.cur].buttons[i], snapshot.as_deref(), i);
+                if comparison == ButtonComparison::Different {
+                    p.cv.frame(r, 1, rgb(0xffa53b));
+                }
+                if self.hover(0, r) {
+                    let device_label = snapshot.as_deref().and_then(|b| b.get(i)).map(|raw| {
+                        let function = crate::device::decode_func(*raw).unwrap_or(Func::Raw(*raw));
+                        self.func_label(s, &function)
+                    }).unwrap_or_else(|| s.g("M811_COMPARE", 3));
+                    comparison_detail = Some(format!("{} {}: {}", s.g("M811_COMPARE", 4), i + 1, device_label));
+                }
+            }
             if self.pressed(0, r) {
                 let items = self.button_menu(s, i);
                 let h = MENU_ITEM_H * items.len() as i32;
                 // the original menu may hang below the window; ours must stay inside it
                 let y = (r.y + r.h + 2).min(WIN_H - 4 - h);
                 self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Button(i), items, x: 334, y, open: None, armed: false })));
+            }
+        }
+        if is_m811 {
+            let info = if snapshot.is_some() { s.g("M811_COMPARE", 1) } else { s.g("M811_COMPARE", 2) };
+            let st = TextStyle::new(10.0, Weight::Regular, WHITE).cjk(11.0);
+            p.label_fit(Rect::new(67, 481, 232, 16), &info, &st, 299);
+            if let Some(detail) = comparison_detail {
+                p.label_fit(Rect::new(67, 498, 232, 16), &detail, &st, 299);
             }
         }
         self.btn_hover = None;
@@ -1833,6 +1870,30 @@ impl State {
 
     fn draw_light(&mut self, p: &mut P) {
         let s = &p.r.strs;
+        if crate::models::current().key == "m811-rgb-pro-m811w" {
+            p.fill(Rect::ltrb(100, 236, 699, 479), rgb(0x272727));
+            let snapshot = self.device.as_ref().and_then(|(_, c)| c.profiles.first())
+                .and_then(|profile| crate::sino::m811_lighting(&profile.image));
+            p.text_in(Rect::new(105, 253, 590, 22), &s.s("M811_LIGHT", 1), &T_TITLE);
+            if let Some((effect, params, colors)) = snapshot {
+                p.text_in(Rect::new(105, 285, 590, 20), &format!("{}: {}", s.s("M811_LIGHT", 2), effect), &T_INFO);
+                if effect == 1 {
+                    p.text_in(Rect::new(105, 313, 590, 20), &format!("{}: {}   {}: {}", s.s("M811_LIGHT", 3), params >> 4, s.s("M811_LIGHT", 4), params & 15), &T_INFO);
+                }
+                p.text_in(Rect::new(105, 346, 590, 20), &s.s("M811_LIGHT", 5), &T_INFO);
+                for (i, [r, g, b]) in colors.iter().copied().enumerate() {
+                    let x = 180 + 90 * i as i32;
+                    let value = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+                    p.fill(Rect::new(x, 377, 34, 24), rgb(value));
+                    p.cv.frame(Rect::new(x, 377, 34, 24), 1, rgb(0xffffff));
+                    p.text_in(Rect::new(x - 10, 408, 54, 16), &format!("DPI{}", i + 1), &T_INFO);
+                }
+            } else {
+                p.text_in(Rect::new(105, 318, 590, 20), &s.s("M811_LIGHT", 6), &T_INFO);
+            }
+            p.text_in(Rect::new(105, 443, 590, 20), &s.s("M811_LIGHT", 7), &T_INFO);
+            return;
+        }
         let Some(modes) = crate::models::current().light_modes() else {
             // zone lighting (RDCfg variant 4 / the 2850): not decoded, the device keeps its setting
             p.fill(Rect::ltrb(100, 236, 699, 479), rgb(0x272727));
@@ -3657,6 +3718,24 @@ fn ed_insert(ed: &mut MacroEd, a: MenuAct) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m811_snapshot_comparison_keeps_unknown_and_missing_states_distinct() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let buttons = [[0x21, 1, 0x06, 0], [0x50, 0x06, 0, 0]];
+        assert_eq!(m811_button_comparison(&Func::Basic(2), Some(&buttons), 0), ButtonComparison::Same);
+        assert_eq!(m811_button_comparison(&Func::Basic(3), Some(&buttons), 0), ButtonComparison::Different);
+        assert_eq!(m811_button_comparison(&Func::Macro("unknown".into()), Some(&buttons), 0), ButtonComparison::Different);
+        assert_eq!(m811_button_comparison(&Func::Raw(buttons[1]), Some(&buttons), 1), ButtonComparison::Same);
+        assert_eq!(m811_button_comparison(&Func::Raw([0; 4]), Some(&buttons), 1), ButtonComparison::Different);
+        assert_eq!(m811_button_comparison(&Func::Basic(2), Some(&buttons), 2), ButtonComparison::Unavailable);
+        assert_eq!(m811_button_comparison(&Func::Basic(2), None, 0), ButtonComparison::Unavailable);
+        for lang in Lang::ALL {
+            let strings = Strings::load(lang);
+            for key in 1..=4 { assert!(!strings.g("M811_COMPARE", key).is_empty()); }
+            for key in 1..=7 { assert!(!strings.s("M811_LIGHT", key).is_empty()); }
+        }
+    }
 
     struct H {
         res: Res,

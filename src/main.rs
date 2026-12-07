@@ -540,18 +540,29 @@ fn main() {
             let d = open_cli().map_err(|e| e.to_string())?;
             let pr = model::Profile::load(std::path::Path::new(file)).ok_or("cannot read profile file")?;
             let cur = device::read_config(&d).map_err(|e| e.to_string())?;
+            let m811 = d.found.model.key == "m811-rgb-pro-m811w";
+            if m811 { sino::validate_m811_profile(&pr, &cur.profiles[0])?; }
             let mut new = cur.clone();
             let mut macros = device::macros_from_device(&cur, &[]);
             new.macros = device::macros_to_device(&mut macros, &cur.macros);
-            new.profiles[n] = device::profile_to_device_with(&pr, &cur.profiles[n], &macros);
+            let dest = if m811 { 0 } else { n };
+            new.profiles[dest] = device::profile_to_device_with(&pr, &cur.profiles[dest], &macros);
             device::write_config(&d, &new, &cur).map_err(|e| e.to_string())?;
-            println!("profile {} written and verified by read-back", n + 1);
-            if new.profiles[n].polling_ms != cur.profiles[n].polling_ms {
+            if new.profiles[dest].polling_ms != cur.profiles[dest].polling_ms {
                 let found = d.found.clone();
                 drop(d);
                 device::usb_reset(&found).map_err(|e| format!("polling needs a reconnect: {e}"))?;
+                if m811 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let reopened = device::Device::open_first(Some(&found.usb_name()))
+                        .map_err(|e| format!("Gravação não confirmada após reconexão: {e}"))?;
+                    let back = device::read_config(&reopened)
+                        .map_err(|e| format!("Gravação não confirmada após reconexão: {e}"))?;
+                    sino::verify_m811_matrix(found.model, &new.profiles[0], &back.profiles[0]).map_err(|e| e.to_string())?;
+                }
                 println!("mouse re-enumerated to apply the polling rate");
             }
+            println!("profile {} written and verified by read-back", n + 1);
             Ok(())
         })();
         if let Err(e) = r {

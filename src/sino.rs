@@ -336,21 +336,56 @@ pub fn write_config(d: &Device, new: &DeviceConfig, current: &DeviceConfig) -> s
         let (g, m) = encode(model, n);
         let (cg, cm) = encode(model, c);
         let dm = mode_of(d, mode);
+        let write_error = |e| if model.key == "m811-rgb-pro-m811w" {
+            std::io::Error::other(format!("Falha ao gravar no mouse; a configuração pode estar parcialmente aplicada e seu estado é desconhecido: {e}"))
+        } else { e };
         if g != cg {
-            write_block(d, mode_cmd(dm, 1), if by24g(model) { GENERAL24 as u8 } else { 0x7b }, &g)?;
+            write_block(d, mode_cmd(dm, 1), if by24g(model) { GENERAL24 as u8 } else { 0x7b }, &g).map_err(write_error)?;
         }
         if m != cm {
-            write_block(d, mode_cmd(dm, 2), 0x50, &m)?;
+            write_block(d, mode_cmd(dm, 2), 0x50, &m).map_err(write_error)?;
         }
     }
-    let back = read_config(d)?;
+    let back = read_config(d).map_err(|e| {
+        if model.key == "m811-rgb-pro-m811w" {
+            std::io::Error::other(format!("Não foi possível verificar a gravação da matriz; o estado do mouse é desconhecido: {e}"))
+        } else { e }
+    })?;
     for mode in 0..(model.modes.max(1) as usize).min(new.profiles.len()) {
         let (a, b) = (&back.profiles[mode], &new.profiles[mode]);
         if (a.stage, a.stages, a.polling_ms) != (b.stage, b.stages, b.polling_ms) {
             return Err(std::io::Error::other("read-back differs from what was written"));
         }
+        if model.key == "m811-rgb-pro-m811w" {
+            verify_m811_matrix(model, b, a)?;
+        }
     }
     Ok(back)
+}
+
+pub fn verify_m811_matrix(model: &Model, expected: &DeviceProfile, actual: &DeviceProfile) -> std::io::Result<()> {
+    let (_, want) = encode(model, expected);
+    let (_, got) = encode(model, actual);
+    let slots: Vec<String> = want.chunks_exact(4).zip(got.chunks_exact(4)).enumerate()
+        .filter_map(|(i, (a, b))| (a != b).then(|| (i + 1).to_string())).collect();
+    if slots.is_empty() { Ok(()) } else {
+        Err(std::io::Error::other(format!("Gravação não confirmada: matriz difere nos slots {}", slots.join(", "))))
+    }
+}
+
+pub fn validate_m811_profile(profile: &crate::model::Profile, current: &DeviceProfile) -> Result<(), String> {
+    let bad: Vec<String> = profile.buttons.iter().enumerate()
+        .filter_map(|(i, f)| {
+            let unsupported = match f {
+                Func::Raw(raw) => current.buttons.get(i) != Some(raw),
+                _ => encode_func(f).is_none() || i >= current.buttons.len(),
+            };
+            unsupported.then(|| format!("{} ({f:?})", i + 1))
+        })
+        .collect();
+    if bad.is_empty() { Ok(()) } else {
+        Err(format!("Nenhuma configuração foi gravada no mouse: função não suportada nos slots {}", bad.join(", ")))
+    }
 }
 
 // ------------------------------------------------------------------ CDrv8832 (M712)
@@ -650,6 +685,14 @@ pub fn encode_func(f: &Func) -> Option<[u8; 4]> {
     if s8801(crate::models::current()) {
         return encode8801(f);
     }
+    if crate::models::current().key == "m811-rgb-pro-m811w" {
+        match f {
+            Func::Basic(2) => return Some([0x21, 0x01, 0x06, 0]),
+            Func::Basic(3) => return Some([0x21, 0x01, 0x19, 0]),
+            Func::Media(i) => return Some([0x22, *[0x08, 0x04, 0x02, 0x01, 0x40, 0x80, 0x10].get((*i as usize).checked_sub(1)?)?, 0, 0]),
+            _ => {}
+        }
+    }
     Some(match f {
         Func::Click => [0x11, 0x01, 0, 0],
         Func::Menu => [0x11, 0x02, 0, 0],
@@ -683,6 +726,15 @@ pub fn encode_func(f: &Func) -> Option<[u8; 4]> {
 pub fn decode_func(b: [u8; 4]) -> Option<Func> {
     if s8801(crate::models::current()) {
         return decode8801(b);
+    }
+    if crate::models::current().key == "m811-rgb-pro-m811w" {
+        match b {
+            [0x21, 1, 0x06, 0] => return Some(Func::Basic(2)),
+            [0x21, 1, 0x19, 0] => return Some(Func::Basic(3)),
+            [0x22, mask, 0, 0] => return [0x08, 0x04, 0x02, 0x01, 0x40, 0x80, 0x10]
+                .iter().position(|&m| m == mask).map(|i| Func::Media(i as u8 + 1)),
+            _ => {}
+        }
     }
     decode_std(b)
 }
@@ -725,6 +777,59 @@ fn decode_std(b: [u8; 4]) -> Option<Func> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m811_copy_paste_and_media_roundtrip() {
+        let model = crate::models::by_key("m811-rgb-pro-m811w").unwrap();
+        crate::models::set_current(model);
+        let cases = [
+            (Func::Basic(2), [0x21, 1, 0x06, 0]),
+            (Func::Basic(3), [0x21, 1, 0x19, 0]),
+            (Func::Media(1), [0x22, 0x08, 0, 0]),
+            (Func::Media(2), [0x22, 0x04, 0, 0]),
+            (Func::Media(3), [0x22, 0x02, 0, 0]),
+            (Func::Media(4), [0x22, 0x01, 0, 0]),
+            (Func::Media(5), [0x22, 0x40, 0, 0]),
+            (Func::Media(6), [0x22, 0x80, 0, 0]),
+            (Func::Media(7), [0x22, 0x10, 0, 0]),
+        ];
+        for (function, bytes) in cases {
+            assert_eq!(encode_func(&function), Some(bytes));
+            assert_eq!(decode_func(bytes), Some(function));
+        }
+        assert_eq!(decode_func([0x22, 0x48, 0, 0]), None);
+        assert_eq!(decode_func([0x22, 0, 1, 0]), None);
+        let mut profile = crate::model::Profile::default();
+        let general = vec![0u8; GENERAL24];
+        let current = decode(model, &general, &defaults(model));
+        profile.buttons[0] = Func::Media(8);
+        profile.buttons[1] = Func::Macro("test".into());
+        let error = validate_m811_profile(&profile, &current).unwrap_err();
+        assert!(error.contains("1 (") && error.contains("2 ("));
+        profile.buttons[0] = Func::Basic(2);
+        profile.buttons[1] = Func::Media(5);
+        assert!(validate_m811_profile(&profile, &current).is_ok());
+        profile.buttons[0] = Func::Raw(current.buttons[0]);
+        assert!(validate_m811_profile(&profile, &current).is_ok());
+        profile.buttons[0] = Func::Raw([0xaa, 0, 0, 0]);
+        assert!(validate_m811_profile(&profile, &current).is_err());
+    }
+
+    #[test]
+    fn m811_matrix_verification_checks_all_slots() {
+        let model = crate::models::by_key("m811-rgb-pro-m811w").unwrap();
+        let mut general = vec![0u8; GENERAL24];
+        general[0] = 100;
+        general[3] = 0x15;
+        let mut matrix = defaults(model);
+        let expected = decode(model, &general, &matrix);
+        assert!(verify_m811_matrix(model, &expected, &expected).is_ok());
+        matrix[4 * 10] ^= 1;
+        matrix[4 * 19] ^= 1;
+        let changed = decode(model, &general, &matrix);
+        let error = verify_m811_matrix(model, &expected, &changed).unwrap_err().to_string();
+        assert!(error.contains("11, 20"), "{error}");
+    }
 
     #[test]
     fn m811_matrix_validates_header_length_and_preserves_unknown_bytes() {

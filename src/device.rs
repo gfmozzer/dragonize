@@ -1416,7 +1416,7 @@ pub fn applied_mark() -> PathBuf {
 /// block 1 carries a copy of the selected profile.
 pub fn live_image(model: &Model, new: &DeviceConfig) -> DeviceConfig {
     let mut new = new.clone();
-    if model.single_live_profile() && new.active != 0 {
+    if (model.single_live_profile() || model.key == "m811-rgb-pro-m811w") && new.active != 0 {
         new.profiles[0] = new.profiles[new.active as usize].clone();
     }
     new
@@ -1449,6 +1449,11 @@ pub fn apply_profiles(
     let _excl = exclusive();
     phase(0);
     let (d, current) = reopen()?;
+    let m811 = d.found.model.key == "m811-rgb-pro-m811w";
+    if m811 {
+        let selected = profiles.get(active as usize).ok_or("Perfil selecionado inválido; nenhuma configuração foi gravada")?;
+        crate::sino::validate_m811_profile(selected, &current.profiles[0])?;
+    }
     phase(1);
     let images = macros_to_device(macros, &current.macros);
     let new = DeviceConfig {
@@ -1456,6 +1461,7 @@ pub fn apply_profiles(
         profiles: (0..5).map(|i| profile_to_device_with(&profiles[i], &current.profiles[i], macros)).collect(),
         macros: images,
     };
+    let new = if m811 { live_image(d.found.model, &new) } else { new };
     if skip_same && !d.found.model.write_only() && live_image(d.found.model, &new) == current {
         return Ok((d, current));
     }
@@ -1468,10 +1474,18 @@ pub fn apply_profiles(
     }
     // BYDUI mice answer every command: no re-enumeration needed
     if !found.model.is_bd() {
-        usb_reset(&found).map_err(|e| e.to_string())?;
+        usb_reset(&found).map_err(|e| {
+            if m811 { format!("Gravação não confirmada após falha de reconexão; estado do mouse desconhecido: {e}") } else { e.to_string() }
+        })?;
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
-    reopen()
+    let (reopened, back) = reopen().map_err(|e| {
+        if m811 { format!("Gravação não confirmada após reconexão; estado do mouse desconhecido: {e}") } else { e }
+    })?;
+    if m811 {
+        crate::sino::verify_m811_matrix(reopened.found.model, &new.profiles[0], &back.profiles[0]).map_err(|e| e.to_string())?;
+    }
+    Ok((reopened, back))
 }
 
 /// Writes only what differs from `current`, then commits and reads back.
@@ -1592,6 +1606,23 @@ mod tests {
         for cpi in [500, 800, 1000, 1300, 2000, 3000, 6200, 8000, 11800, 12400] {
             assert_eq!(dpi_decode(dpi_encode(cpi)), cpi, "{cpi}");
         }
+    }
+
+    #[test]
+    fn m811_live_image_uses_selected_local_profile() {
+        let model = crate::models::by_key("m811-rgb-pro-m811w").unwrap();
+        let make_profile = |button| DeviceProfile {
+            stage: 0, stages: [[0; 5]; 5], polling_ms: 1,
+            buttons: vec![[button, 0, 0, 0]], led: [0; 7], image: Vec::new(),
+        };
+        let config = DeviceConfig {
+            active: 3,
+            profiles: (0..5).map(make_profile).collect(),
+            macros: vec![],
+        };
+        let image = live_image(model, &config);
+        assert_eq!(image.profiles[0].buttons[0][0], 3);
+        assert_eq!(config.profiles[0].buttons[0][0], 0);
     }
 
     #[test]

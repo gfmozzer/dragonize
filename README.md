@@ -15,8 +15,28 @@
 </p>
 
 > [!IMPORTANT]
+> This is a development copy of [Dragonize](https://github.com/vitormoreiradesenvolvedor/dragonize),
+> with work in progress for the Redragon M811RGB-PRO / M811W. Support is
+> experimental: back up your profiles before applying settings.
+
+## M811RGB-PRO status
+
+- Button matrix reading has been tested over USB (`258a:002e`) and the wireless
+  receiver (`258a:002f`). The UI keeps local profiles and shows differences from
+  the latest device reading.
+- In a wired test, individual keys, Copy, Paste, Forward and Back worked.
+  Other keys and combinations need further validation.
+- Volume Up and Mute were written and emitted HID reports, but had no effect
+  in the test environment; keyboard audio shortcuts also failed. Media support
+  needs further investigation.
+- The lighting screen displays the last reading and DPI colors; lighting
+  editing and macros for this model are not yet implemented.
+- Five profiles are stored locally; the mouse exposes one live configuration
+  per connection. Read-back verification does not prove physical behavior.
+
+> [!IMPORTANT]
 > **Dragonize is in its testing phase.** It is being tested right now on the
-> **Redragon M711 Cobra** and the **Redragon M801 Sniper**. Every other model was
+> **Redragon M711 Cobra**, **Redragon M801 Sniper** and **M811RGB-PRO**. Most other models were
 > added by studying Redragon's own Windows software and has **not** been tried on
 > real hardware yet. Your feedback is what makes each model work: please
 > [open an issue](../../issues/new/choose) telling us what worked and what did

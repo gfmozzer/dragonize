@@ -15,8 +15,28 @@
 </p>
 
 > [!IMPORTANT]
+> Esta é uma cópia de desenvolvimento de [Dragonize](https://github.com/vitormoreiradesenvolvedor/dragonize),
+> com trabalho em andamento para o Redragon M811RGB-PRO / M811W. O suporte é
+> experimental: faça backup dos perfis antes de aplicar configurações.
+
+## Estado do M811RGB-PRO
+
+- A leitura da matriz de botões foi testada via cabo (`258a:002e`) e receptor
+  sem fio (`258a:002f`). A interface mantém os perfis locais e mostra diferenças
+  em relação à última leitura do dispositivo.
+- Em um teste pelo cabo, atribuições de teclas simples, Copiar, Colar, Avançar
+  e Voltar funcionaram. Outras teclas e combinações dependem de validação.
+- As funções Volume + e Mudo foram gravadas e emitiram eventos HID, mas não
+  produziram efeito no ambiente de teste; atalhos de áudio do teclado também
+  apresentaram falha. O suporte multimídia ainda requer investigação.
+- A tela de iluminação apresenta dados da última leitura e cores de DPI;
+  edição de iluminação e macros para este modelo ainda não estão implementadas.
+- Há cinco perfis locais; o mouse apresenta uma configuração ativa por conexão.
+  A verificação por releitura não garante a execução física de uma função.
+
+> [!IMPORTANT]
 > **O Dragonize está em fase de testes.** Neste momento ele está sendo testado no
-> **Redragon M711 Cobra** e no **Redragon M801 Sniper**. Todos os outros modelos
+> **Redragon M711 Cobra**, **Redragon M801 Sniper** e **M811RGB-PRO**. A maioria dos outros modelos
 > foram adicionados estudando o próprio software de Windows da Redragon e **ainda
 > não** foram experimentados em hardware real. O seu feedback é o que faz cada
 > modelo funcionar: por favor [abra uma issue](../../issues/new/choose) contando o

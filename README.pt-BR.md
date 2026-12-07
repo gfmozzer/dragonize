@@ -27,12 +27,18 @@
 - Em um teste pelo cabo, atribuições de teclas simples, Copiar, Colar, Avançar
   e Voltar funcionaram. Outras teclas e combinações dependem de validação.
 - As funções Volume + e Mudo foram gravadas e emitiram eventos HID, mas não
-  produziram efeito no ambiente de teste; atalhos de áudio do teclado também
-  apresentaram falha. O suporte multimídia ainda requer investigação.
+  produziram efeito no ambiente de teste. No exemplar cabeado, o descritor HID
+  marca os campos multimídia como constantes (`81 03`), e o Linux os ignora ao
+  mapear entradas. A correção dessa incompatibilidade ainda não foi aplicada.
+  Atalhos de áudio do teclado também falharam, por causa ainda não determinada.
 - A tela de iluminação apresenta dados da última leitura e cores de DPI;
   edição de iluminação e macros para este modelo ainda não estão implementadas.
 - Há cinco perfis locais; o mouse apresenta uma configuração ativa por conexão.
   A verificação por releitura não garante a execução física de uma função.
+
+Uma imagem experimental para Linux x86_64 está disponível nas [Releases](../../releases).
+Ela foi compilada no Kubuntu 26.04 com glibc 2.43 e não foi validada em outras
+distribuições ou versões mais antigas.
 
 > [!IMPORTANT]
 > **O Dragonize está em fase de testes.** Neste momento ele está sendo testado no
@@ -69,7 +75,7 @@ um aplicativo nativo para Linux que conversa direto com o dispositivo via USB
 * Editor de macros com gravação de teclas, modificadores (Ctrl, Shift, Alt,
   Super) e atrasos
 * Níveis e cores de DPI, taxa de polling, efeitos de iluminação
-* Cinco perfis no próprio mouse, salvos e carregados de arquivos
+* Até cinco perfis salvos em arquivos; o suporte a perfis no dispositivo varia por modelo
 * O botão de perfil embaixo do mouse troca de perfil como no Windows: um pequeno
   modo em segundo plano percebe o toque e aplica aquele perfil
 * Velocidade do ponteiro, aceleração e velocidade da rolagem por perfil,

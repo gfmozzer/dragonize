@@ -27,12 +27,18 @@
 - In a wired test, individual keys, Copy, Paste, Forward and Back worked.
   Other keys and combinations need further validation.
 - Volume Up and Mute were written and emitted HID reports, but had no effect
-  in the test environment; keyboard audio shortcuts also failed. Media support
-  needs further investigation.
+  in the test environment. On the tested wired device, the HID descriptor
+  marks the media fields constant (`81 03`), so Linux ignores them during input
+  mapping. A fix for this incompatibility is not implemented yet. Keyboard
+  audio shortcuts also failed for a separate, undetermined reason.
 - The lighting screen displays the last reading and DPI colors; lighting
   editing and macros for this model are not yet implemented.
 - Five profiles are stored locally; the mouse exposes one live configuration
   per connection. Read-back verification does not prove physical behavior.
+
+An experimental Linux x86_64 image is available from [Releases](../../releases).
+It was built on Kubuntu 26.04 with glibc 2.43 and has not been tested on other
+distributions or older releases.
 
 > [!IMPORTANT]
 > **Dragonize is in its testing phase.** It is being tested right now on the
@@ -68,7 +74,7 @@ Wine.
 * Macro editor with recording of keys, modifiers (Ctrl, Shift, Alt, Super) and
   delays
 * DPI levels and colors, polling rate, lighting effects
-* Five on board profiles, saved and loaded from files
+* Up to five profiles saved to files; on-device profile support varies by model
 * The profile button under the mouse switches profiles like on Windows: a small
   background mode notices the press and applies that profile
 * Pointer speed, acceleration and wheel speed per profile, applied to this mouse

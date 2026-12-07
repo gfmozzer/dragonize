@@ -465,6 +465,8 @@ struct MenuState {
     open: Option<usize>,
     /// false until the release of the click that opened the menu has passed
     armed: bool,
+    /// Selection in the root menu and optionally its submenu.
+    keyboard: Option<(usize, Option<usize>)>,
 }
 
 // ------------------------------------------------------------------ dialogs
@@ -560,6 +562,7 @@ pub struct State {
     btn_hover: Option<usize>,
     /// First button row shown when the model has more buttons than rows.
     btn_top: usize,
+    m811_focus: Option<usize>,
     /// The connected mouse and what it held when last read/written.
     device: Option<(crate::device::Device, crate::device::DeviceConfig)>,
     /// Apply running in the background (write, reconnect, reopen).
@@ -635,6 +638,7 @@ impl State {
             inp: Input::default(),
             btn_hover: None,
             btn_top: 0,
+            m811_focus: None,
             device: None,
             busy: None,
             kprof: None,
@@ -1574,6 +1578,8 @@ impl State {
             Func::Middle => s.g("FUNCTION_STRING", 3),
             Func::Forward => s.g("FUNCTION_STRING", 4),
             Func::Back => s.g("FUNCTION_STRING", 5),
+            Func::LegacyForward => format!("{} !", s.g("FUNCTION_STRING", 4)),
+            Func::LegacyBack => format!("{} !", s.g("FUNCTION_STRING", 5)),
             Func::Key(k) => if k.is_empty() { "key".into() } else { k.clone() },
             Func::Combo(k) => if k.is_empty() { s.g("FUNCTION_STRING", 7) } else { k.clone() },
             Func::Basic(i) => s.g("BASIC", *i as u32),
@@ -1627,6 +1633,108 @@ impl State {
         v
     }
 
+    /// Original schematic; only positions supported by evidence are interactive.
+    fn draw_m811_views(&mut self, p: &mut P) {
+        let s = &p.r.strs;
+        let small = TextStyle::new(10.0, Weight::Regular, WHITE).cjk(11.0);
+        const ORDER: [usize; 13] = [0, 1, 2, 4, 3, 9, 11, 13, 15, 8, 10, 12, 14];
+        if self.top() == 0 {
+            for key in &self.inp.keys {
+                if key.pressed && key.name == "Tab" {
+                    let next = match self.m811_focus.and_then(|slot| ORDER.iter().position(|&i| i == slot)) {
+                        Some(i) if self.inp.shift => (i + ORDER.len() - 1) % ORDER.len(),
+                        Some(i) => (i + 1) % ORDER.len(),
+                        None if self.inp.shift => ORDER.len() - 1,
+                        None => 0,
+                    };
+                    self.m811_focus = Some(ORDER[next]);
+                }
+            }
+        }
+        p.text_in(Rect::new(102, 200, 190, 16), &s.g("M811_VIEWS", 1), &small);
+        // The body contours are original schematics, not a photo of the device.
+        // Horizontal slices make the curved shell visible behind the actual controls.
+        for y in 219..333 {
+            let inset = if y < 236 { (236 - y) * (236 - y) / 20 }
+                else if y > 301 { (y - 301) * (y - 301) / 35 } else { 0 };
+            let left = 133 + inset;
+            let right = 262 - inset;
+            if right > left {
+                let edge = y == 219 || y == 332;
+                p.fill(Rect::new(left, y, right - left, 1), rgb(if edge { 0x86919c } else { 0x78818b }));
+                if right - left > 4 && !edge {
+                    let shade = if y < 279 { 0x252a31 } else if y < 312 { 0x30363e } else { 0x292f36 };
+                    p.fill(Rect::new(left + 2, y, right - left - 4, 1), rgb(shade));
+                }
+            }
+        }
+        // The side profile slopes down toward the nose at the left and rises to a rear hump.
+        for x in 116..284 {
+            let top = if x < 160 { 389 - (x - 116) * 25 / 44 }
+                else if x < 205 { 364 - (x - 160) / 8 }
+                else { 359 + (x - 205) * (x - 205) / 180 };
+            let bottom = if x < 130 { 448 + (x - 116) / 2 }
+                else if x < 265 { 455 } else { 455 - (x - 265) / 2 };
+            if top < bottom {
+                p.fill(Rect::new(x, top, 1, bottom - top), rgb(0x89939d));
+                if bottom - top > 4 {
+                    p.fill(Rect::new(x, top + 2, 1, bottom - top - 4), rgb(if x < 140 { 0x252a31 } else { 0x30363e }));
+                }
+            }
+        }
+        // A low red seam reinforces the side-on shape without implying an extra button.
+        p.fill(Rect::new(135, 452, 117, 2), rgb(0x942935));
+        p.text_in(Rect::new(102, 340, 190, 18), &s.g("M811_VIEWS", 2), &small);
+        // Numbered side keys map to slots 9–16; the two center controls remain unverified.
+        let controls = [
+            (Rect::new(141, 225, 48, 42), Some(0), "L".to_string()),
+            (Rect::new(207, 225, 47, 42), Some(1), "R".to_string()),
+            (Rect::new(191, 225, 14, 35), Some(2), "M".to_string()),
+            (Rect::new(187, 269, 22, 18), None, "?".to_string()),
+            (Rect::new(187, 290, 22, 18), None, "?".to_string()),
+            (Rect::new(132, 370, 53, 20), Some(4), s.g("M811_VIEWS", 3)),
+            (Rect::new(188, 370, 53, 20), Some(3), s.g("M811_VIEWS", 4)),
+        ];
+        for (r, slot, label) in controls {
+            self.m811_control(p, r, slot, &label, &small);
+        }
+        for (row, numbers) in [[2, 4, 6, 8], [1, 3, 5, 7]].iter().enumerate() {
+            for (column, number) in numbers.iter().enumerate() {
+                let r = Rect::new(132 + column as i32 * 34, 397 + row as i32 * 27, 29, 23);
+                self.m811_control(p, r, Some(7 + *number as usize), &number.to_string(), &small);
+            }
+        }
+        p.text_in(Rect::new(102, 464, 190, 15), &s.g("M811_VIEWS", 5), &small);
+    }
+
+    fn m811_control(&mut self, p: &mut P, r: Rect, slot: Option<usize>, label: &str, style: &TextStyle) {
+        let active = matches!(self.layers.last(), Some(Layer::Menu(MenuState { owner: MenuOwner::Button(i), .. })) if Some(*i) == slot);
+        let focused = slot.is_some() && self.m811_focus == slot;
+        let hot = slot.is_some() && (self.hover(0, r) || active || focused);
+        // Inset corners visually distinguish the physical caps from the larger hitbox.
+        let outline = rgb(if hot { 0xffffff } else if slot.is_some() { 0x98a3ae } else { 0x68717b });
+        let face = rgb(if hot { 0x9b2630 } else if slot.is_some() { 0x4b5662 } else { 0x333b43 });
+        p.fill(Rect::new(r.x + 2, r.y, r.w - 4, r.h), outline);
+        p.fill(Rect::new(r.x, r.y + 2, r.w, r.h - 4), outline);
+        p.fill(Rect::new(r.x + 2, r.y + 1, r.w - 4, r.h - 2), face);
+        p.fill(Rect::new(r.x + 1, r.y + 2, r.w - 2, r.h - 4), face);
+        if slot == Some(2) {
+            for y in (r.y + 4..r.y + r.h - 3).step_by(5) {
+                p.fill(Rect::new(r.x + 3, y, r.w - 6, 1), rgb(0xaab5be));
+            }
+        }
+        p.text_in(r, label, style);
+        if let Some(i) = slot {
+            let keyboard = focused && self.top() == 0 && self.inp.keys.iter().any(|k| k.pressed && (k.name == "Enter" || k.name == "Space"));
+            if self.pressed(0, r) || keyboard {
+                self.m811_focus = Some(i);
+                let items = self.button_menu(&p.r.strs, i);
+                let y = (r.y + r.h + 2).min(WIN_H - 4 - MENU_ITEM_H * items.len() as i32);
+                self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Button(i), items, x: 334, y, open: None, armed: keyboard, keyboard: keyboard.then_some((0, None)) })));
+            }
+        }
+    }
+
     fn draw_general(&mut self, p: &mut P) {
         let s = &p.r.strs;
         let model = crate::models::current();
@@ -1637,7 +1745,9 @@ impl State {
                 format!("num_{}", i + 1)
             }
         };
-        match model.photo.filter(|_| !model.is_m801()) {
+        if model.key == "m811-rgb-pro-m811w" {
+            self.draw_m811_views(p);
+        } else { match model.photo.filter(|_| !model.is_m801()) {
             Some(photo) => {
                 p.img(photo, 102, 201);
                 for i in 0..model.slot_count() {
@@ -1647,7 +1757,7 @@ impl State {
                 }
             }
             None => p.img("mouse", 102, 201),
-        }
+        }}
         let menu_open = match self.layers.last() {
             Some(Layer::Menu(m)) => match m.owner { MenuOwner::Button(b) => Some(b), _ => None },
             _ => None,
@@ -1696,7 +1806,7 @@ impl State {
                 let h = MENU_ITEM_H * items.len() as i32;
                 // the original menu may hang below the window; ours must stay inside it
                 let y = (r.y + r.h + 2).min(WIN_H - 4 - h);
-                self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Button(i), items, x: 334, y, open: None, armed: false })));
+                self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Button(i), items, x: 334, y, open: None, armed: false, keyboard: None })));
             }
         }
         if is_m811 {
@@ -1705,6 +1815,9 @@ impl State {
             p.label_fit(Rect::new(67, 481, 232, 16), &info, &st, 299);
             if let Some(detail) = comparison_detail {
                 p.label_fit(Rect::new(67, 498, 232, 16), &detail, &st, 299);
+            }
+            if self.profiles[self.cur].buttons.iter().any(|f| matches!(f, Func::LegacyForward | Func::LegacyBack)) {
+                p.label_fit(Rect::new(67, 513, 232, 12), &s.g("M811_VIEWS", 6), &st, 299);
             }
         }
         self.btn_hover = None;
@@ -2116,7 +2229,7 @@ impl State {
                 let h = MENU_ITEM_H * items.len() as i32;
                 let x = (r.x + r.w / 2).min(WIN_W - MENU_W - 4);
                 let y = (r.y + r.h + 2).min(WIN_H - 4 - h);
-                self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Key(i), items, x, y, open: None, armed: false })));
+                self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Key(i), items, x, y, open: None, armed: false, keyboard: None })));
             }
         }
         if paint {
@@ -2365,32 +2478,59 @@ impl State {
     fn draw_menu(&mut self, p: &mut P, layer: usize, m: &mut MenuState) {
         let active = layer == self.top();
         let mouse = self.inp.mouse;
-        draw_menu_panel(p, m.x, m.y, &m.items, None);
-        // hover selection
+        if active {
+            for k in &self.inp.keys {
+                if !k.pressed { continue; }
+                if k.name == "Escape" { self.cmds.push(Cmd::Pop); continue; }
+                let Some((root, sub)) = m.keyboard else { continue; };
+                match k.name.as_str() {
+                    "ArrowDown" | "ArrowUp" => {
+                        let down = k.name == "ArrowDown";
+                        if let Some(j) = sub {
+                            let n = m.items[root].sub.len();
+                            if n > 0 { m.keyboard = Some((root, Some(if down { (j + 1) % n } else { (j + n - 1) % n }))); }
+                        } else {
+                            let n = m.items.len();
+                            if n > 0 { m.keyboard = Some((if down { (root + 1) % n } else { (root + n - 1) % n }, None)); m.open = None; }
+                        }
+                    }
+                    "ArrowRight" if sub.is_none() && !m.items[root].sub.is_empty() => {
+                        m.open = Some(root); m.keyboard = Some((root, Some(0)));
+                    }
+                    "ArrowLeft" if sub.is_some() => { m.open = None; m.keyboard = Some((root, None)); }
+                    "Enter" | "Space" => {
+                        let item = if let Some(j) = sub { &m.items[root].sub[j] } else { &m.items[root] };
+                        if let Some(a) = item.act.clone() { self.cmds.push(Cmd::MenuAct(m.owner, a)); }
+                        else if !item.sub.is_empty() { m.open = Some(root); m.keyboard = Some((root, Some(0))); }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut hovered = None;
         for (i, _) in m.items.iter().enumerate() {
             let r = Rect::new(m.x, m.y + MENU_ITEM_H * i as i32, MENU_W, MENU_ITEM_H);
-            if active && r.contains(mouse) {
-                hovered = Some(i);
-            }
+            if active && r.contains(mouse) { hovered = Some(i); }
         }
-        if let Some(h) = hovered {
-            m.open = if m.items[h].sub.is_empty() { None } else { Some(h) };
+        // Mouse interaction takes over from keyboard selection immediately.
+        if active && self.inp.pressed { m.keyboard = None; }
+        if m.keyboard.is_none() {
+            if let Some(h) = hovered { m.open = if m.items[h].sub.is_empty() { None } else { Some(h) }; }
         }
         let mut sub_hover = None;
         if let Some(o) = m.open {
             let (sx, sy) = sub_pos(m, o);
             for (j, _) in m.items[o].sub.iter().enumerate() {
                 let r = Rect::new(sx, sy + MENU_ITEM_H * j as i32, MENU_W, MENU_ITEM_H);
-                if active && r.contains(mouse) {
-                    sub_hover = Some(j);
-                }
+                if active && r.contains(mouse) { sub_hover = Some(j); }
             }
         }
-        draw_menu_panel(p, m.x, m.y, &m.items, hovered.or(m.open));
+        let key_root = m.keyboard.map(|(i, _)| i);
+        draw_menu_panel(p, m.x, m.y, &m.items, key_root.or(hovered).or(m.open));
         if let Some(o) = m.open {
             let (sx, sy) = sub_pos(m, o);
-            draw_menu_panel(p, sx, sy, &m.items[o].sub, sub_hover);
+            let key_sub = m.keyboard.and_then(|(i, j)| if i == o { j } else { None });
+            draw_menu_panel(p, sx, sy, &m.items[o].sub, key_sub.or(sub_hover));
         }
         if active && self.inp.released {
             let pick = match (hovered, sub_hover, m.open) {
@@ -2398,17 +2538,8 @@ impl State {
                 (None, Some(j), Some(o)) => m.items[o].sub[j].act.clone(),
                 _ => None,
             };
-            // the release of the click that opened the menu only arms it
-            if !m.armed {
-                m.armed = true;
-            } else if let Some(a) = pick {
-                self.cmds.push(Cmd::MenuAct(m.owner, a));
-            }
-        }
-        for k in &self.inp.keys {
-            if k.pressed && k.name == "Escape" && active {
-                self.cmds.push(Cmd::Pop);
-            }
+            if !m.armed { m.armed = true; }
+            else if let Some(a) = pick { self.cmds.push(Cmd::MenuAct(m.owner, a)); }
         }
     }
 
@@ -3113,7 +3244,7 @@ impl State {
                             MenuItem::leaf(s.s("MACRO", 32), MenuAct::InsertDelay),
                         ];
                         let y = (r.y + r.h + 1).min(WIN_H - 4 - MENU_ITEM_H * items.len() as i32);
-                        self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::MacroMore, items, x: 573, y, open: None, armed: true })));
+                        self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::MacroMore, items, x: 573, y, open: None, armed: true, keyboard: None })));
                     }
                 }
             }
@@ -3259,7 +3390,7 @@ impl State {
                 "keymenu" | "keymedia" => {
                     let items = self.key_menu(s, 20);
                     let open = (name == "keymedia").then(|| items.len() - 2);
-                    self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Key(20), items, x: 300, y: 260, open, armed: open.is_some() }));
+                    self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Key(20), items, x: 300, y: 260, open, armed: open.is_some(), keyboard: None }));
                 }
                 "keyset" => {
                     // a remapped key and the lighting of the third mode
@@ -3298,11 +3429,11 @@ impl State {
             }
             "btnmenu" => {
                 let items = self.button_menu(s, 4);
-                self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Button(4), items, x: 334, y: 333, open: None, armed: false }));
+                self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Button(4), items, x: 334, y: 333, open: None, armed: false, keyboard: None }));
             }
             "sub_adv" => {
                 let items = self.button_menu(s, 4);
-                self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Button(4), items, x: 334, y: 281, open: Some(8), armed: true }));
+                self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Button(4), items, x: 334, y: 281, open: Some(8), armed: true, keyboard: None }));
             }
             "perm" => self.layers.push(Layer::Dialog(Dialog::Permission)),
             // what the live window shows with whatever is plugged in right now, which no other
@@ -3352,7 +3483,7 @@ impl State {
             }
             "sub_basic" => {
                 let items = self.button_menu(s, 4);
-                self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Button(4), items, x: 334, y: 333, open: Some(7), armed: true }));
+                self.layers.push(Layer::Menu(MenuState { owner: MenuOwner::Button(4), items, x: 334, y: 333, open: Some(7), armed: true, keyboard: None }));
             }
             "firekey" => self.layers.push(Layer::Dialog(Dialog::FireKey { button: 3, fk: FireKey::default(), focus: 0, times: "3".into(), delay: "10".into() })),
             "assignkey" => self.layers.push(Layer::Dialog(Dialog::AssignKey { button: 5, key: String::new() })),
@@ -3791,6 +3922,101 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn m811_visual_controls_use_selected_profile_offline() {
+        let mut h = H::new("m811-visual");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.cur = 1;
+        let original = h.st.profiles[0].clone();
+        let untouched = h.st.profiles[1].buttons[3].clone();
+        h.click(150, 380);
+        assert!(matches!(h.st.layers.last(), Some(Layer::Menu(MenuState { owner: MenuOwner::Button(4), .. }))));
+        let (x, y) = match h.st.layers.last() { Some(Layer::Menu(m)) => (m.x, m.y), _ => unreachable!() };
+        h.click(x + 40, y + 8);
+        assert_eq!(h.st.profiles[1].buttons[4], Func::Click);
+        assert_eq!(h.st.profiles[1].buttons[3], untouched);
+        assert_eq!(h.st.profiles[0], original);
+        h.click(155, 240);
+        assert!(matches!(h.st.layers.last(), Some(Layer::Menu(MenuState { owner: MenuOwner::Button(0), .. }))));
+        h.st.layers.clear();
+        for (row, numbers) in [[2, 4, 6, 8], [1, 3, 5, 7]].iter().enumerate() {
+            for (column, number) in numbers.iter().enumerate() {
+                h.click(145 + column as i32 * 34, 405 + row as i32 * 27);
+                assert!(matches!(h.st.layers.last(), Some(Layer::Menu(MenuState { owner: MenuOwner::Button(i), .. })) if *i == 7 + *number as usize));
+                h.st.layers.clear();
+            }
+        }
+        h.click(205, 380);
+        assert!(matches!(h.st.layers.last(), Some(Layer::Menu(MenuState { owner: MenuOwner::Button(3), .. }))));
+        h.st.layers.clear();
+        h.click(198, 278); // unverified center control
+        assert!(h.st.layers.is_empty());
+        h.st.m811_focus = None;
+        h.tap("Tab");
+        assert_eq!(h.st.m811_focus, Some(0));
+        h.tap("Enter");
+        assert!(matches!(h.st.layers.last(), Some(Layer::Menu(MenuState { owner: MenuOwner::Button(0), .. }))));
+    }
+
+    #[test]
+    fn m811_keyboard_menu_supports_submenus_and_immediate_mouse_selection() {
+        let mut h = H::new("m811-menu-keyboard");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.m811_focus = Some(4);
+        h.tap("Enter");
+        for _ in 0..12 { h.tap("ArrowDown"); }
+        h.tap("ArrowRight");
+        h.tap("ArrowDown");
+        h.tap("ArrowDown");
+        h.tap("Enter");
+        assert!(h.st.layers.is_empty());
+        assert_eq!(h.st.profiles[0].buttons[4], Func::Dpi(3));
+        h.tap("Enter");
+        let (x, y) = match h.st.layers.last() {
+            Some(Layer::Menu(m)) => { assert!(m.armed); (m.x, m.y) },
+            _ => panic!("keyboard did not open menu"),
+        };
+        h.click(x + 40, y + MENU_ITEM_H + 8);
+        assert!(h.st.layers.is_empty());
+        assert_eq!(h.st.profiles[0].buttons[4], Func::Menu);
+    }
+
+    #[test]
+    fn m811_legacy_warning_keeps_status_and_hover_detail_visible() {
+        let mut h = H::new("m811-warning");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.frame(h.at(400, 210));
+        let before = h.cv.px.clone();
+        h.st.profiles[0].buttons[3] = Func::LegacyForward;
+        h.frame(h.at(400, 210));
+        let region = |pixels: &[Rgba], y: usize| -> Vec<Rgba> {
+            (y..y + 12).flat_map(|row| pixels[row * WIN_W as usize + 67..row * WIN_W as usize + 299].iter().copied()).collect()
+        };
+        assert_eq!(region(&before, 481), region(&h.cv.px, 481), "offline status must remain visible");
+        assert_eq!(region(&before, 498), region(&h.cv.px, 498), "hover detail must remain visible");
+        assert_ne!(region(&before, 513), region(&h.cv.px, 513), "legacy warning must be shown separately");
+    }
+
+    #[test]
+    fn m811_legacy_assignments_remain_ambiguous_until_reassigned() {
+        let mut h = H::new("m811-legacy");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let path = h.dir.join("legacy.pfd");
+        let mut profile = h.st.profiles[0].clone();
+        profile.buttons[3] = Func::LegacyForward;
+        profile.buttons[4] = Func::Back;
+        profile.save(&path, 0).unwrap();
+        let loaded = Profile::load(&path).unwrap();
+        assert_eq!(loaded.buttons[3], Func::LegacyForward);
+        assert_eq!(loaded.buttons[4], Func::Back);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Func=Forward"));
+        assert!(text.contains("Func=BackV2"));
+        assert_eq!(crate::sino::encode_func(&Func::Back), Some([0x11, 0x08, 0, 0]));
+        assert_eq!(crate::sino::encode_func(&Func::Forward), Some([0x11, 0x10, 0, 0]));
+        assert!(crate::sino::encode_func(&Func::LegacyForward).is_none());
     }
 
     #[test]

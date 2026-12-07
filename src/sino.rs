@@ -386,6 +386,8 @@ pub fn verify_m811_matrix(model: &Model, expected: &DeviceProfile, actual: &Devi
 }
 
 pub fn validate_m811_profile(profile: &crate::model::Profile, current: &DeviceProfile) -> Result<(), String> {
+    let ambiguous: Vec<String> = profile.buttons.iter().enumerate().filter_map(|(i, f)| matches!(f, Func::LegacyForward | Func::LegacyBack).then(|| (i + 1).to_string())).collect();
+    if !ambiguous.is_empty() { return Err(format!("M811: reassign ambiguous legacy Forward/Back functions in slots {} before applying", ambiguous.join(", "))); }
     let bad: Vec<String> = profile.buttons.iter().enumerate()
         .filter_map(|(i, f)| {
             let unsupported = match f {
@@ -699,6 +701,8 @@ pub fn encode_func(f: &Func) -> Option<[u8; 4]> {
     }
     if crate::models::current().key == "m811-rgb-pro-m811w" {
         match f {
+            Func::Forward => return Some([0x11, 0x10, 0, 0]),
+            Func::Back => return Some([0x11, 0x08, 0, 0]),
             Func::Basic(2) => return Some([0x21, 0x01, 0x06, 0]),
             Func::Basic(3) => return Some([0x21, 0x01, 0x19, 0]),
             Func::Media(i) => return Some([0x22, *[0x08, 0x04, 0x02, 0x01, 0x40, 0x80, 0x10].get((*i as usize).checked_sub(1)?)?, 0, 0]),
@@ -741,6 +745,8 @@ pub fn decode_func(b: [u8; 4]) -> Option<Func> {
     }
     if crate::models::current().key == "m811-rgb-pro-m811w" {
         match b {
+            [0x11, 0x08, 0, 0] => return Some(Func::Back),
+            [0x11, 0x10, 0, 0] => return Some(Func::Forward),
             [0x21, 1, 0x06, 0] => return Some(Func::Basic(2)),
             [0x21, 1, 0x19, 0] => return Some(Func::Basic(3)),
             [0x22, mask, 0, 0] => return [0x08, 0x04, 0x02, 0x01, 0x40, 0x80, 0x10]
@@ -789,6 +795,18 @@ fn decode_std(b: [u8; 4]) -> Option<Func> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m811_legacy_functions_block_apply_and_codec_is_corrected() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        assert_eq!(decode_func([0x11, 0x08, 0, 0]), Some(Func::Back));
+        assert_eq!(decode_func([0x11, 0x10, 0, 0]), Some(Func::Forward));
+        let mut profile = crate::model::Profile::default();
+        let model = crate::models::current();
+        let current = decode(model, &vec![0u8; GENERAL24], &defaults(model));
+        profile.buttons[3] = Func::LegacyForward;
+        assert!(validate_m811_profile(&profile, &current).unwrap_err().contains('4'));
+    }
 
     #[test]
     fn m811_lighting_reads_only_valid_general_block() {

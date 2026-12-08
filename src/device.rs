@@ -1422,6 +1422,76 @@ pub fn live_image(model: &Model, new: &DeviceConfig) -> DeviceConfig {
     new
 }
 
+/// Explicit edits for the selected M811 profile, independent of local saves.
+#[derive(Clone, Default)]
+pub struct M811GeneralIntent {
+    pub stage: bool,
+    pub dpi: [bool; 5],
+    pub enabled: [bool; 5],
+    pub polling: bool,
+    pub pointer: [bool; 4],
+}
+
+#[derive(Clone)]
+pub struct M811Intent {
+    pub slots: Vec<usize>,
+    pub baseline: Profile,
+    pub whole_profile: bool,
+    pub general: M811GeneralIntent,
+}
+
+pub fn m811_merge(model: &Model, current: &DeviceConfig, profile: &Profile, intent: &M811Intent) -> Result<DeviceConfig, String> {
+    let mut new = current.clone();
+    let target = new.profiles.get_mut(0).ok_or("M811: leitura incompleta")?;
+    for &i in &intent.slots {
+        let f = profile.buttons.get(i).ok_or_else(|| format!("M811: slot {} inválido", i + 1))?;
+        let code = match f {
+            Func::Raw(raw) if current.profiles[0].buttons.get(i) == Some(raw) => *raw,
+            Func::LegacyForward | Func::LegacyBack | Func::Raw(_) => return Err(format!("M811: função ambígua ou não suportada no slot {}", i + 1)),
+            _ => crate::sino::encode_func(f).ok_or_else(|| format!("M811: função não suportada no slot {}", i + 1))?,
+        };
+        *target.buttons.get_mut(i).ok_or_else(|| format!("M811: slot {} inválido", i + 1))? = code;
+    }
+    if !model.buttons.iter().zip(&target.buttons).any(|(_, b)| matches!(crate::sino::decode_func(*b), Some(Func::Click))) {
+        return Err("M811: ao menos um botão deve manter a função de clique".into());
+    }
+    let general = &intent.general;
+    if intent.whole_profile || general.stage { target.stage = profile.dpi_stage as u8; }
+    for i in 0..5 {
+        if intent.whole_profile || general.enabled[i] { target.stages[i][0] = profile.dpi_enabled[i] as u8; }
+        if intent.whole_profile || general.dpi[i] {
+            let v = model.dpi_encode(profile.dpi[i]);
+            target.stages[i][1..5].copy_from_slice(&[v as u8, (v >> 8) as u8, v as u8, (v >> 8) as u8]);
+        }
+    }
+    if intent.whole_profile || general.polling { target.polling_ms = polling_encode(profile.polling); }
+    if !target.stages.iter().any(|s| s[0] != 0) {
+        return Err("M811: ao menos um estágio de DPI deve permanecer habilitado".into());
+    }
+    if target.stage as usize >= target.stages.len() || target.stages[target.stage as usize][0] == 0 {
+        return Err("M811: o estágio de DPI ativo deve estar habilitado".into());
+    }
+    // BY24G encodes only enabled stages and loses their original indices and disabled values.
+    // Reject changes that require those identities instead of silently losing data.
+    if intent.whole_profile && target.stages.iter().any(|s| s[0] == 0) {
+        return Err("M811: não é possível aplicar um perfil com estágios DPI desabilitados sem perda de dados".into());
+    }
+    if !intent.whole_profile && (general.stage || general.dpi.iter().any(|changed| *changed))
+        && current.profiles[0].stages.iter().any(|stage| stage[0] == 0)
+    {
+        return Err("M811: não é possível identificar estágios DPI individuais após compactação".into());
+    }
+    for i in 0..5 {
+        if !intent.whole_profile && general.enabled[i] && target.stages[i][0] != current.profiles[0].stages[i][0] {
+            return Err("M811: alterar estágios DPI habilitados não é suportado com segurança".into());
+        }
+        if !intent.whole_profile && general.dpi[i] && (target.stages[i][0] == 0 || profile.dpi_enabled[..=i].iter().any(|enabled| !enabled)) {
+            return Err(format!("M811: não é possível identificar com segurança o estágio DPI {} após compactação", i + 1));
+        }
+    }
+    Ok(new)
+}
+
 /// The Apply path, also run by the background mode when the mouse's profile
 /// button is pressed: (re)open + read, write only the changed fields (verified),
 /// re-enumerate the mouse, reopen it. `phase` reports progress (0 open, 1 write,
@@ -1434,6 +1504,7 @@ pub fn apply_profiles(
     active: u8,
     skip_same: bool,
     phase: &dyn Fn(u8),
+    intent: Option<&M811Intent>,
 ) -> Result<(Device, DeviceConfig), String> {
     let reopen = || -> Result<(Device, DeviceConfig), String> {
         let mut last = String::from("mouse not connected");
@@ -1450,18 +1521,19 @@ pub fn apply_profiles(
     phase(0);
     let (d, current) = reopen()?;
     let m811 = d.found.model.key == "m811-rgb-pro-m811w";
-    if m811 {
-        let selected = profiles.get(active as usize).ok_or("Perfil selecionado inválido; nenhuma configuração foi gravada")?;
-        crate::sino::validate_m811_profile(selected, &current.profiles[0])?;
-    }
-    phase(1);
-    let images = macros_to_device(macros, &current.macros);
-    let new = DeviceConfig {
-        active,
-        profiles: (0..5).map(|i| profile_to_device_with(&profiles[i], &current.profiles[i], macros)).collect(),
-        macros: images,
+    let new = if m811 {
+        let selected = profiles.get(active as usize).ok_or("Perfil selecionado inválido")?;
+        let intent = intent.ok_or("M811: nenhuma alteração explícita foi fornecida")?;
+        m811_merge(d.found.model, &current, selected, intent)?
+    } else {
+        let images = macros_to_device(macros, &current.macros);
+        DeviceConfig {
+            active,
+            profiles: (0..5).map(|i| profile_to_device_with(&profiles[i], &current.profiles[i], macros)).collect(),
+            macros: images,
+        }
     };
-    let new = if m811 { live_image(d.found.model, &new) } else { new };
+    phase(1);
     if skip_same && !d.found.model.write_only() && live_image(d.found.model, &new) == current {
         return Ok((d, current));
     }

@@ -487,6 +487,7 @@ enum Dialog {
     NewMacro { name: String },
     Confirm(Confirm),
     Notice(String),
+    DiscardGeneral(String),
     /// The mouse is there but its device node is root-only: offer the udev rule.
     Permission,
     /// Several supported mice are plugged: pick the one to configure.
@@ -542,6 +543,11 @@ pub struct State {
     kbrush: usize,
     pub profiles: Vec<Profile>,
     saved: Vec<Profile>,
+    m811_baseline: Vec<Profile>,
+    m811_pending: Vec<Vec<usize>>,
+    m811_whole_profile: Vec<bool>,
+    m811_general: Vec<crate::device::M811GeneralIntent>,
+    saved_macros: Vec<Macro>,
     pub cur: usize,
     pub macros: Vec<Macro>,
     pub lang: Lang,
@@ -620,6 +626,11 @@ impl State {
             kpaint: false,
             kbrush: 0,
             saved: profiles.clone(),
+            m811_baseline: profiles.clone(),
+            m811_pending: vec![Vec::new(); profiles.len()],
+            m811_whole_profile: vec![false; profiles.len()],
+            m811_general: vec![crate::device::M811GeneralIntent::default(); profiles.len()],
+            saved_macros: macros.clone(),
             profiles,
             cur: 0,
             macros,
@@ -675,6 +686,11 @@ impl State {
         self.dir = m.profile_dir(&self.base);
         let (profiles, macros) = Self::load_dir(&self.dir);
         self.saved = profiles.clone();
+        self.m811_baseline = profiles.clone();
+        self.m811_pending = vec![Vec::new(); profiles.len()];
+        self.m811_whole_profile = vec![false; profiles.len()];
+        self.m811_general = vec![crate::device::M811GeneralIntent::default(); profiles.len()];
+        self.saved_macros = macros.clone();
         self.profiles = profiles;
         self.macros = macros;
         self.dpi_edit = None;
@@ -784,12 +800,15 @@ impl State {
             if let Some((_, cfg)) = &mut self.device {
                 cfg.profiles[p].stage = stage;
             }
-            let v = (stage as usize).min(4);
-            // the mouse did this, so it is not an edit waiting to be applied
+            self.observe_live_stage(p, (stage as usize).min(4));
+        }
+    }
+
+    fn observe_live_stage(&mut self, profile: usize, value: usize) {
+        let pending = crate::models::current().key == "m811-rgb-pro-m811w" && (self.m811_general[profile].stage || self.m811_whole_profile[profile]);
+        if !pending {
             for set in [&mut self.profiles, &mut self.saved] {
-                if let Some(pr) = set.get_mut(p) {
-                    pr.dpi_stage = v;
-                }
+                if let Some(pr) = set.get_mut(profile) { pr.dpi_stage = value; }
             }
         }
     }
@@ -957,6 +976,9 @@ impl State {
     /// Sends the UI profiles to the mouse (only changed fields), verified by read-back.
     /// Apply button's device step, also used by `--device-apply` (blocking).
     pub fn apply_to_device(&mut self) -> Result<(), String> {
+        if crate::models::current().key == "m811-rgb-pro-m811w" {
+            return Err("M811: --device-apply não aplica perfis salvos automaticamente; nenhuma alteração foi aplicada".into());
+        }
         let rx = self.spawn_apply().ok_or("mouse not connected")?;
         loop {
             match rx.recv().map_err(|e| e.to_string())? {
@@ -965,6 +987,7 @@ impl State {
                     let (d, c, m) = r?;
                     self.device = Some((d, c));
                     self.macros = m;
+                    self.m811_applied();
                     return Ok(());
                 }
                 ApplyMsg::KbDone(r) => {
@@ -1011,6 +1034,9 @@ impl State {
         let profiles = self.profiles.clone();
         let mut macros = self.macros.clone();
         let active = self.cur as u8;
+        let is_m811 = crate::models::current().key == "m811-rgb-pro-m811w";
+        let intent = is_m811.then(|| M811Intent { slots: self.m811_pending[self.cur].clone(), baseline: self.m811_baseline[self.cur].clone(), whole_profile: self.m811_whole_profile[self.cur], general: self.m811_general[self.cur].clone() });
+        let pointer_changed = intent.as_ref().is_some_and(|i| i.whole_profile || i.general.pointer.iter().any(|v| *v));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // fresh read: survives unplug/replug and a mouse attached after start
@@ -1018,9 +1044,14 @@ impl State {
             let phase = |p| {
                 let _ = tx.send(ApplyMsg::Phase(p));
             };
-            let r = apply_profiles(usb.as_deref(), &profiles, &mut macros, active, false, &phase).map(|(d, c)| {
-                crate::pointer::apply(&d.found, &profiles[active as usize]);
-                (d, c, macros)
+            let preflight = intent.as_ref().map_or(Ok(()), |i| crate::pointer::validate_changes(i.general.pointer, i.whole_profile));
+            let r = preflight.and_then(|()| apply_profiles(usb.as_deref(), &profiles, &mut macros, active, false, &phase, intent.as_ref())).and_then(|(d, c)| {
+                if is_m811 && pointer_changed {
+                    crate::pointer::apply_changes(&d.found, &profiles[active as usize], &intent.as_ref().unwrap().baseline, intent.as_ref().unwrap().whole_profile, intent.as_ref().unwrap().general.pointer).map_err(|e| format!("{e}; mouse settings may already have changed"))?;
+                } else if !is_m811 {
+                    crate::pointer::apply(&d.found, &profiles[active as usize]);
+                }
+                Ok((d, c, macros))
             });
             let _ = tx.send(ApplyMsg::Done(r));
         });
@@ -1127,14 +1158,22 @@ impl State {
             Ok((d, c, m)) => {
                 self.device = Some((d, c));
                 self.macros = m;
-                let _ = save_macros(&self.dir, &self.macros);
+                self.m811_applied();
+                if crate::models::current().key != "m811-rgb-pro-m811w" { let _ = save_macros(&self.dir, &self.macros); }
                 if close {
                     self.requests.push(Request::Close);
                 } else {
                     self.flash("OK".into());
                 }
             }
-            Err(e) => self.flash(e),
+            Err(e) => {
+                let general = &self.m811_general[self.cur];
+                let pending = self.m811_whole_profile[self.cur] || general.stage || general.polling || general.dpi.iter().any(|x| *x) || general.enabled.iter().any(|x| *x) || general.pointer.iter().any(|x| *x);
+                if crate::models::current().key == "m811-rgb-pro-m811w" && pending {
+                    self.layers.push(Layer::Dialog(Dialog::DiscardGeneral(e.clone())));
+                }
+                self.flash(e);
+            }
         }
         false
     }
@@ -1166,6 +1205,22 @@ impl State {
         self.device.as_ref().map(|(d, _)| d.path.display().to_string()).or_else(|| self.kdev.as_ref().map(|(d, _)| d.path.display().to_string()))
     }
 
+    fn m811_applied(&mut self) {
+        if crate::models::current().key == "m811-rgb-pro-m811w" {
+            self.m811_pending[self.cur].clear();
+            self.m811_whole_profile[self.cur] = false;
+            self.m811_general[self.cur] = crate::device::M811GeneralIntent::default();
+            self.m811_baseline[self.cur] = self.profiles[self.cur].clone();
+        }
+    }
+
+    fn m811_all_buttons(&mut self, profile: usize) {
+        if crate::models::current().key == "m811-rgb-pro-m811w" {
+            self.m811_pending[profile] = (0..self.profiles[profile].buttons.len()).collect();
+            self.m811_whole_profile[profile] = true;
+        }
+    }
+
     pub fn save_all(&mut self) -> std::io::Result<()> {
         if let Some(p) = &self.kprof {
             p.save(&self.dir.join("Keyboard.ini"))?;
@@ -1173,9 +1228,12 @@ impl State {
             return Ok(());
         }
         for (i, p) in self.profiles.iter().enumerate() {
-            p.save(&self.dir.join(format!("RSProfile{}.pfd", i + 1)), i)?;
+            if crate::models::current().key != "m811-rgb-pro-m811w" || self.saved.get(i) != Some(p) {
+                p.save(&self.dir.join(format!("RSProfile{}.pfd", i + 1)), i)?;
+            }
         }
-        save_macros(&self.dir, &self.macros)?;
+        if crate::models::current().key != "m811-rgb-pro-m811w" || self.macros != self.saved_macros { save_macros(&self.dir, &self.macros)?; }
+        self.saved_macros = self.macros.clone();
         self.saved = self.profiles.clone();
         Ok(())
     }
@@ -1313,11 +1371,13 @@ impl State {
     fn set_func(&mut self, b: usize, f: Func) {
         let p = &mut self.profiles[self.cur];
         let old = std::mem::replace(&mut p.buttons[b], f);
-        // original rule: at least one button must keep the "click" function
-        if !p.buttons.iter().any(|f| *f == Func::Click) {
+        // M811 click safety is checked against the fresh hardware image at apply time.
+        if crate::models::current().key != "m811-rgb-pro-m811w" && !p.buttons.iter().any(|f| *f == Func::Click) {
             p.buttons[b] = old;
             let msg = self.strs_cache_warning();
             self.layers.push(Layer::Dialog(Dialog::Notice(msg)));
+        } else if crate::models::current().key == "m811-rgb-pro-m811w" && !self.m811_pending[self.cur].contains(&b) {
+            self.m811_pending[self.cur].push(b);
         }
     }
 
@@ -1541,7 +1601,7 @@ impl State {
             1 => {
                 if let Some(path) = rfd::FileDialog::new().add_filter("pfd", &["pfd"]).pick_file() {
                     match Profile::load(&path) {
-                        Some(pr) => self.profiles[self.cur] = pr,
+                        Some(pr) => { self.profiles[self.cur] = pr; self.m811_all_buttons(self.cur); },
                         None => self.flash(format!("? {}", path.display())),
                     }
                 }
@@ -1552,7 +1612,7 @@ impl State {
                 Err(e) => self.flash(e.to_string()),
                 Ok(()) => {
                     if !self.start_apply(true) {
-                        self.requests.push(Request::Close);
+                        if crate::models::current().key == "m811-rgb-pro-m811w" { self.flash("mouse not connected".into()); } else { self.requests.push(Request::Close); }
                     }
                 }
             },
@@ -1564,7 +1624,7 @@ impl State {
                 Err(e) => self.flash(e.to_string()),
                 Ok(()) => {
                     if !self.start_apply(false) {
-                        self.flash("OK".into());
+                        self.flash(if crate::models::current().key == "m811-rgb-pro-m811w" { "mouse not connected" } else { "OK" }.into());
                     }
                 }
             },
@@ -1840,8 +1900,11 @@ impl State {
                 v = lo as i32 + (t * (hi - lo) as f32).round() as i32;
             }
             // finer control than the original: one step per wheel notch
-            v += self.wheel(0, hit);
+            let wheel = self.wheel(0, hit);
+            let edited = (self.drag == Some((DRAG_SLIDER, k)) && self.inp.down && self.top() == 0) || wheel != 0;
+            v += wheel;
             let v = v.clamp(lo as i32, hi as i32) as u32;
+            if edited && crate::models::current().key == "m811-rgb-pro-m811w" { self.m811_general[self.cur].pointer[k] = true; }
             let pr = self.p();
             match k {
                 0 => pr.acceleration = v,
@@ -1864,6 +1927,7 @@ impl State {
             let w = 16 + p.width(&s.s("General", 6 + i as u32), &T_POLL);
             if self.pressed(0, Rect::new(x, 440, w, 17)) {
                 self.p().polling = i;
+                if crate::models::current().key == "m811-rgb-pro-m811w" { self.m811_general[self.cur].polling = true; }
             }
         }
     }
@@ -1897,9 +1961,11 @@ impl State {
                 // at least one stage stays enabled
                 if p2.dpi_enabled.iter().filter(|e| **e).count() > 1 || !p2.dpi_enabled[i] {
                     p2.dpi_enabled[i] = !p2.dpi_enabled[i];
+                    if crate::models::current().key == "m811-rgb-pro-m811w" { self.m811_general[self.cur].enabled[i] = true; }
                 }
             } else if self.pressed(0, lr) {
                 self.p().dpi_stage = i;
+                if crate::models::current().key == "m811-rgb-pro-m811w" { self.m811_general[self.cur].stage = true; }
             }
             let cx = DPI_CX[i];
             p.img("dpi_track", cx - 18, 250);
@@ -1920,14 +1986,17 @@ impl State {
             // exact sensitivity: wheel steps one table entry (100/200 CPI), Shift = 10 entries
             let wl = self.wheel(0, hit) + self.wheel(0, Rect::new(cx - 30, 458, 60, 18));
             idx += wl as i64 * if self.inp.shift { 10 } else { 1 };
-            if self.pressed(0, Rect::new(cx - 2, 236, 6, 14)) {
+            let plus = self.pressed(0, Rect::new(cx - 2, 236, 6, 14));
+            if plus {
                 idx += 1;
             }
+            if crate::models::current().key == "m811-rgb-pro-m811w" && (wl != 0 || plus || (self.drag == Some((DRAG_DPI, i)) && self.inp.down)) { self.m811_general[self.cur].dpi[i] = true; }
             let idx = idx.clamp(0, n as i64 - 1) as usize;
             let new_dpi = vals[idx];
             if new_dpi != self.profiles[self.cur].dpi[i] {
                 // editing a stage makes it the active one, so the change is felt after Apply
                 self.p().dpi_stage = i;
+                if crate::models::current().key == "m811-rgb-pro-m811w" { self.m811_general[self.cur].stage = true; }
             }
             self.p().dpi[i] = new_dpi;
             p.img("x2", cx - 26, dpi_thumb_y(idx, n));
@@ -1965,6 +2034,7 @@ impl State {
                         if let Ok(v) = buf.parse::<i64>() {
                             self.profiles[self.cur].dpi[i] = snap_dpi(v);
                             self.profiles[self.cur].dpi_stage = i;
+                            if crate::models::current().key == "m811-rgb-pro-m811w" { self.m811_general[self.cur].dpi[i] = true; self.m811_general[self.cur].stage = true; }
                         }
                         self.dpi_edit = None;
                     } else if cancel {
@@ -2567,6 +2637,7 @@ impl State {
                 true,
             ),
             Dialog::Notice(_) => (s.s("WARNING", 1), false),
+            Dialog::DiscardGeneral(_) => (s.s("WARNING", 1), true),
             Dialog::Permission => (s.s("WARNING", 1), true),
             Dialog::SelectDevice { list, .. } => {
                 // every row the same port: one device that dozens of entries answer for, so the
@@ -2703,6 +2774,17 @@ impl State {
                         ok = true;
                     }
                 }
+            }
+            Dialog::DiscardGeneral(error) => {
+                let msg = format!("{error}\nDiscard pending DPI, polling and pointer settings? Button edits will be kept.");
+                let mut y = 245;
+                for para in msg.split('\n') {
+                    for line in p.wrap_words(para, &T_DLG, 380) {
+                        p.text_in(Rect::new(DLG.x, y, DLG.w, 17), &line, &T_DLG);
+                        y += 20;
+                    }
+                }
+                if keys.iter().any(|k| k.pressed && k.name == "Enter") { ok = true; }
             }
             Dialog::Permission => {
                 let mut y = 250;
@@ -2954,8 +3036,8 @@ impl State {
                             }
                         }
                     }
-                    Confirm::RestoreOne => self.profiles[self.cur] = Profile::default(),
-                    Confirm::RestoreAll => self.profiles = vec![Profile::default(); 5],
+                    Confirm::RestoreOne => { self.profiles[self.cur] = Profile::default(); self.m811_all_buttons(self.cur); },
+                    Confirm::RestoreAll => { self.profiles = vec![Profile::default(); 5]; for i in 0..5 { self.m811_all_buttons(i); } },
                     Confirm::DeleteMacro => {
                         let n = self.layers.len();
                         if let Some(Layer::Macro(ed)) = self.layers.get_mut(n.wrapping_sub(2)) {
@@ -2971,6 +3053,11 @@ impl State {
                 }
             }
             Dialog::Notice(_) => self.cmds.push(Cmd::Pop),
+            Dialog::DiscardGeneral(_) => {
+                self.m811_whole_profile[self.cur] = false;
+                self.m811_general[self.cur] = crate::device::M811GeneralIntent::default();
+                self.cmds.push(Cmd::Pop);
+            },
             Dialog::SelectDevice { list, sel, .. } => {
                 self.cmds.push(Cmd::Pop);
                 if let Some(f) = list.get(*sel) {
@@ -3922,6 +4009,88 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn m811_pending_edits_survive_saves_and_profile_switches() {
+        let mut h = H::new("m811-pending");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let same = h.st.profiles[0].buttons[5].clone();
+        h.st.set_func(5, same);
+        h.st.set_func(5, Func::Back);
+        h.st.cur = 1;
+        h.st.set_func(7, Func::Forward);
+        h.st.save_all().unwrap();
+        assert_eq!(h.st.m811_pending[0], vec![5]);
+        assert_eq!(h.st.m811_pending[1], vec![7]);
+        h.st.m811_applied();
+        assert!(h.st.m811_pending[1].is_empty());
+        assert_eq!(h.st.m811_pending[0], vec![5]);
+        h.st.cur = 0;
+        assert_eq!(h.st.m811_pending[0], vec![5]); // failed apply has not acknowledged intent
+    }
+
+    #[test]
+    fn m811_failed_apply_retains_whole_profile_intent_for_retry() {
+        let mut h = H::new("m811-failed-retry");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.m811_all_buttons(0);
+        let pending = h.st.m811_pending[0].clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.st.busy = Some(Busy { rx, phase: 0, since: Instant::now(), close_after: false });
+        tx.send(ApplyMsg::Done(Err("simulated read/write failure".into()))).unwrap();
+        assert!(!h.st.poll_apply());
+        assert_eq!(h.st.m811_pending[0], pending);
+        assert!(h.st.m811_whole_profile[0]);
+        assert!(h.st.status.as_ref().unwrap().0.contains("simulated read/write failure"));
+        h.st.m811_applied();
+        assert!(h.st.m811_pending[0].is_empty());
+        assert!(!h.st.m811_whole_profile[0]);
+    }
+
+    #[test]
+    fn m811_discard_failed_general_intent_preserves_pending_buttons() {
+        let mut h = H::new("m811-discard-general");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.set_func(13, Func::Back);
+        h.st.m811_general[0].dpi[2] = true;
+        h.st.m811_whole_profile[0] = true;
+        h.st.m811_general[1].polling = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.st.busy = Some(Busy { rx, phase: 0, since: Instant::now(), close_after: false });
+        tx.send(ApplyMsg::Done(Err("unsupported DPI or pointer setting".into()))).unwrap();
+        assert!(!h.st.poll_apply());
+        assert!(matches!(h.st.layers.last(), Some(Layer::Dialog(Dialog::DiscardGeneral(_)))));
+        h.st.dialog_ok(&Dialog::DiscardGeneral("unsupported DPI or pointer setting".into()));
+        assert_eq!(h.st.m811_pending[0], vec![13]);
+        assert!(!h.st.m811_general[0].dpi[2]);
+        assert!(!h.st.m811_whole_profile[0]);
+        assert!(h.st.m811_general[1].polling);
+    }
+
+    #[test]
+    fn m811_general_intent_tracks_user_selection_and_ignores_live_updates() {
+        let mut h = H::new("m811-general-intent");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.observe_live_stage(0, 2);
+        assert_eq!(h.st.profiles[0].dpi_stage, 2);
+        assert!(!h.st.m811_general[0].stage);
+        h.st.tab = 1;
+        h.frame(Input { pressed: true, down: true, ..h.at(DPI_LABEL_X[2] + 5, 210) });
+        assert!(h.st.m811_general[0].stage);
+        h.st.observe_live_stage(0, 1);
+        assert_eq!(h.st.profiles[0].dpi_stage, 2);
+        h.st.tab = 0;
+        let x = POLL_X[h.st.profiles[0].polling];
+        h.frame(Input { pressed: true, down: true, ..h.at(x + 1, 445) });
+        assert!(h.st.m811_general[0].polling);
+    }
+
+    #[test]
+    fn m811_cli_apply_reports_that_no_changes_were_applied() {
+        let mut h = H::new("m811-cli-apply");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        assert!(h.st.apply_to_device().unwrap_err().contains("nenhuma alteração"));
     }
 
     #[test]

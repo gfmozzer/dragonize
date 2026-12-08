@@ -102,9 +102,69 @@ pub fn apply(found: &Found, p: &Profile) -> String {
     format!("pointer settings speed {speed:.2} {} wheel x{scroll:.2}: {}", if flat { "flat" } else { "adaptive" }, done.join(", "))
 }
 
+/// Apply only pointer fields explicitly edited in this profile.
+pub fn validate_changes(pointer: [bool; 4], whole_profile: bool) -> Result<(), String> {
+    validate_changes_on(pointer, whole_profile, std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "x11"))
+}
+
+fn validate_changes_on(pointer: [bool; 4], whole_profile: bool, x11: bool) -> Result<(), String> {
+    if pointer[3] { return Err("Double-click speed is not supported per device".into()); }
+    if (pointer[2] || whole_profile) && x11 { return Err("Scroll speed is not supported by xinput".into()); }
+    Ok(())
+}
+
+pub fn apply_changes(found: &Found, p: &Profile, _baseline: &Profile, whole_profile: bool, pointer: [bool; 4]) -> Result<(), String> {
+    let speed_changed = whole_profile || pointer[1];
+    let acceleration_changed = whole_profile || pointer[0];
+    let scroll_changed = whole_profile || pointer[2];
+    validate_changes(pointer, whole_profile)?;
+    if !(speed_changed || acceleration_changed || scroll_changed) { return Ok(()); }
+    let (speed, flat, scroll) = values(p);
+    let nodes = pointer_nodes(&found.usb);
+    if nodes.is_empty() { return Err("pointer settings: no pointer interface found".into()); }
+    let x11 = std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "x11");
+    for node in nodes {
+        if !x11 {
+            let path = format!("/org/kde/KWin/InputDevice/{node}");
+            let set = |prop: &str, sig: &str, val: &str| run(Command::new("busctl").args(["--user", "set-property", "org.kde.KWin", &path, "org.kde.KWin.InputDevice", prop, sig, val]));
+            if speed_changed && !set("pointerAcceleration", "d", &format!("{speed:.2}")) { return Err("Failed to set pointer speed".into()); }
+            if acceleration_changed && (!set("pointerAccelerationProfileFlat", "b", if flat { "true" } else { "false" }) || !set("pointerAccelerationProfileAdaptive", "b", if flat { "false" } else { "true" })) { return Err("Failed to set pointer acceleration".into()); }
+            if scroll_changed && !set("scrollFactor", "d", &format!("{scroll:.2}")) { return Err("Failed to set scroll speed".into()); }
+        } else {
+            let id = xinput_id(&node).ok_or("pointer settings: no pointer interface found")?;
+
+            if speed_changed && !run(Command::new("xinput").args(["set-prop", &id, "libinput Accel Speed", &format!("{speed:.2}")])) { return Err("Failed to set pointer speed".into()); }
+            if acceleration_changed {
+                let (a, f) = if flat { ("0", "1") } else { ("1", "0") };
+                if !(run(Command::new("xinput").args(["set-prop", &id, "libinput Accel Profile Enabled", a, f, "0"])) || run(Command::new("xinput").args(["set-prop", &id, "libinput Accel Profile Enabled", a, f]))) { return Err("Failed to set pointer acceleration".into()); }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_double_click_is_rejected_during_preflight() {
+        assert!(validate_changes([false, false, false, true], false).is_err());
+        assert!(validate_changes([false; 4], false).is_ok());
+        assert!(validate_changes_on([false; 4], true, true).is_err());
+        assert!(validate_changes_on([false; 4], true, false).is_ok());
+    }
+
+    #[test]
+    fn x11_whole_profile_preflight_rejects_before_write_and_can_retry_buttons() {
+        let mut writes = 0;
+        let apply = validate_changes_on([false; 4], true, true).map(|()| { writes += 1; });
+        assert!(apply.is_err());
+        assert_eq!(writes, 0);
+        let retry = validate_changes_on([false; 4], false, true).map(|()| { writes += 1; });
+        assert!(retry.is_ok());
+        assert_eq!(writes, 1);
+    }
 
     #[test]
     fn defaults_map_to_neutral_speed_and_wheel() {

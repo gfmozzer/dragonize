@@ -335,6 +335,16 @@ pub fn read_config(d: &Device) -> std::io::Result<DeviceConfig> {
     Ok(DeviceConfig { active: 0, profiles, macros: vec![[0u8; MACRO_SLOT]; MACRO_SLOTS] })
 }
 
+fn verify_general(model: &Model, expected: &DeviceProfile, actual: &DeviceProfile) -> std::io::Result<()> {
+    let expected = if model.key == "m811-rgb-pro-m811w" {
+        let (g, m) = encode(model, expected);
+        decode(model, &g, &m)
+    } else { expected.clone() };
+    if (actual.stage, actual.stages, actual.polling_ms) != (expected.stage, expected.stages, expected.polling_ms) {
+        Err(std::io::Error::other("read-back differs from what was written"))
+    } else { Ok(()) }
+}
+
 pub fn write_config(d: &Device, new: &DeviceConfig, current: &DeviceConfig) -> std::io::Result<DeviceConfig> {
     let model = d.found.model;
     if s8832(model) {
@@ -365,9 +375,7 @@ pub fn write_config(d: &Device, new: &DeviceConfig, current: &DeviceConfig) -> s
     })?;
     for mode in 0..(model.modes.max(1) as usize).min(new.profiles.len()) {
         let (a, b) = (&back.profiles[mode], &new.profiles[mode]);
-        if (a.stage, a.stages, a.polling_ms) != (b.stage, b.stages, b.polling_ms) {
-            return Err(std::io::Error::other("read-back differs from what was written"));
-        }
+        verify_general(model, b, a)?;
         if model.key == "m811-rgb-pro-m811w" {
             verify_m811_matrix(model, b, a)?;
         }
@@ -795,6 +803,202 @@ fn decode_std(b: [u8; 4]) -> Option<Func> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m811_explicit_edits_merge_into_fresh_image() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let model = crate::models::current();
+        let mut matrix = defaults(model);
+        let unused = (0..matrix.len()/4).find(|i| !model.buttons.iter().any(|b| b.off as usize == *i)).unwrap();
+        matrix[unused*4..unused*4+4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let live = decode(model, &vec![0u8; GENERAL24], &matrix);
+        let current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        let mut profile = crate::model::Profile::default();
+        let baseline = profile.clone();
+        profile.buttons[0] = Func::LegacyForward;
+        profile.buttons[13] = Func::Forward;
+        profile.buttons[15] = Func::Back;
+        profile.polling = (profile.polling + 1) % 4;
+        let intent = crate::device::M811Intent { slots: vec![13, 15], baseline: profile.clone(), whole_profile: false, general: crate::device::M811GeneralIntent::default() };
+        let merged = crate::device::m811_merge(model, &current, &profile, &intent).unwrap();
+        let (g, m) = encode(model, &merged.profiles[0]);
+        let (old_g, old_m) = encode(model, &current.profiles[0]);
+        assert_eq!(g, old_g);
+        let changed: Vec<_> = m.chunks_exact(4).zip(old_m.chunks_exact(4)).enumerate().filter_map(|(i, (a,b))| (a != b).then_some(i)).collect();
+        assert_eq!(changed, vec![13, 15]);
+        assert_eq!(&m[unused*4..unused*4+4], &[0xde, 0xad, 0xbe, 0xef]);
+        let invalid = crate::device::M811Intent { slots: vec![0], baseline, whole_profile: false, general: crate::device::M811GeneralIntent::default() };
+        assert!(crate::device::m811_merge(model, &current, &profile, &invalid).is_err());
+        profile.buttons[0] = Func::Click;
+        assert!(crate::device::m811_merge(model, &current, &profile, &invalid).is_ok());
+        assert_eq!(encode(model, &current.profiles[0]).1, old_m);
+        let mut no_click = current.clone();
+        for button in &mut no_click.profiles[0].buttons {
+            if matches!(decode_func(*button), Some(Func::Click)) { *button = encode_func(&Func::Disabled).unwrap(); }
+        }
+        let remove_click = crate::device::M811Intent { slots: vec![], baseline: profile.clone(), whole_profile: false, general: crate::device::M811GeneralIntent::default() };
+        assert!(crate::device::m811_merge(model, &no_click, &profile, &remove_click).is_err());
+    }
+
+    #[test]
+    fn m811_merge_rejects_unmapped_click_and_preserves_equal_raw() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let model = crate::models::current();
+        let mut matrix = defaults(model);
+        let unused = (0..matrix.len()/4).find(|i| !model.buttons.iter().any(|b| b.off as usize == *i)).unwrap();
+        matrix[unused*4..unused*4+4].copy_from_slice(&encode_func(&Func::Click).unwrap());
+        let live = decode(model, &vec![0u8; GENERAL24], &matrix);
+        let mut current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        for b in &mut current.profiles[0].buttons {
+            if matches!(decode_func(*b), Some(Func::Click)) { *b = encode_func(&Func::Disabled).unwrap(); }
+        }
+        let mut profile = crate::model::Profile::default();
+        let mut intent = crate::device::M811Intent { slots: vec![], baseline: profile.clone(), whole_profile: false, general: Default::default() };
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+        current.profiles[0].buttons[0] = encode_func(&Func::Click).unwrap();
+        current.profiles[0].buttons[1] = [0xde, 0xad, 0xbe, 0xef];
+        profile.buttons[1] = Func::Raw([0xde, 0xad, 0xbe, 0xef]);
+        intent.slots = vec![1];
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_ok());
+        profile.buttons[1] = Func::Raw([0xaa, 0xbb, 0xcc, 0xdd]);
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+    }
+
+    #[test]
+    fn m811_general_intent_applies_equal_values_without_unrelated_fields() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let model = crate::models::current();
+        let live = decode(model, &vec![0u8; GENERAL24], &defaults(model));
+        let mut current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        let profile = crate::model::Profile::default();
+        current.profiles[0].stage = 4;
+        current.profiles[0].polling_ms = 99;
+        for stage in &mut current.profiles[0].stages { stage[0] = 1; }
+        current.profiles[0].stages[0] = [1, 77, 0, 77, 0];
+        let mut intent = crate::device::M811Intent { slots: vec![], baseline: profile.clone(), whole_profile: false, general: Default::default() };
+        intent.general.stage = true;
+        intent.general.polling = true;
+        intent.general.dpi[0] = true;
+        let merged = crate::device::m811_merge(model, &current, &profile, &intent).unwrap();
+        assert_eq!(merged.profiles[0].stage, profile.dpi_stage as u8);
+        assert_ne!(merged.profiles[0].polling_ms, 99);
+        assert_eq!(merged.profiles[0].stages[0][0], 1);
+        assert_ne!(merged.profiles[0].stages[0][1], 77);
+    }
+
+    #[test]
+    fn m811_compacted_profile_rejects_unproven_stage_identity() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let model = crate::models::current();
+        let mut g = vec![0u8; GENERAL24]; g[3] = 0x12;
+        let live = decode(model, &g, &defaults(model));
+        let current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        let mut profile = crate::model::Profile::default();
+        profile.dpi_stage = 1;
+        let mut intent = crate::device::M811Intent { slots: vec![13], baseline: profile.clone(), whole_profile: false, general: Default::default() };
+        profile.buttons[13] = Func::Back;
+        let before = current.clone();
+        intent.general.stage = true;
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+        assert_eq!(current, before);
+        intent.general.stage = false;
+        intent.general.dpi[1] = true;
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+        assert_eq!(current, before);
+        intent.general.dpi[1] = false;
+        let retry = crate::device::m811_merge(model, &current, &profile, &intent).unwrap();
+        assert_ne!(retry.profiles[0].buttons[13], current.profiles[0].buttons[13]);
+        assert_eq!(retry.profiles[0].stages, current.profiles[0].stages);
+    }
+
+    #[test]
+    fn m811_enable_disable_intent_is_rejected_without_writing() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let model = crate::models::current();
+        let mut g = vec![0u8; GENERAL24]; g[3] = 0x15;
+        let live = decode(model, &g, &defaults(model));
+        let mut current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        let mut profile = crate::model::Profile::default();
+        let mut intent = crate::device::M811Intent { slots: vec![13], baseline: profile.clone(), whole_profile: false, general: Default::default() };
+        profile.buttons[13] = Func::Back;
+        intent.general.enabled[2] = true;
+        profile.dpi_enabled[2] = false;
+        let before = current.clone();
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+        assert_eq!(current, before);
+        current.profiles[0].stages[2][0] = 0;
+        profile.dpi_enabled[2] = true;
+        let before = current.clone();
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+        assert_eq!(current, before);
+        intent.general.enabled[2] = false;
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_ok());
+    }
+
+    #[test]
+    fn other_by24g_models_keep_strict_general_verification() {
+        let model = crate::models::by_key("m602-ks").unwrap();
+        let mut g = vec![0u8; GENERAL24]; g[3] = 0x25;
+        let mut expected = decode(model, &g, &defaults(model));
+        expected.stages[0][0] = 0;
+        let (wire, matrix) = encode(model, &expected);
+        let actual = decode(model, &wire, &matrix);
+        assert!(verify_general(model, &expected, &actual).is_err());
+    }
+
+    #[test]
+    fn m811_rejects_lossy_dpi_changes_and_empty_result() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let model = crate::models::current();
+        let mut g = vec![0u8; GENERAL24]; g[3] = 0x12;
+        let live = decode(model, &g, &defaults(model));
+        let current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        let mut profile = crate::model::Profile::default();
+        let mut intent = crate::device::M811Intent { slots: vec![], baseline: profile.clone(), whole_profile: false, general: Default::default() };
+        intent.general.dpi[2] = true;
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+        intent.general.dpi[2] = false;
+        intent.general.enabled[0] = true; intent.general.enabled[1] = true;
+        profile.dpi_enabled[0] = false; profile.dpi_enabled[1] = false;
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).unwrap_err().contains("ao menos um"));
+        intent.general = Default::default();
+        intent.whole_profile = true;
+        assert!(crate::device::m811_merge(model, &current, &profile, &intent).is_err());
+    }
+
+    #[test]
+    fn m811_by24g_verification_compares_compacted_wire_state() {
+        let model = crate::models::by_key("m811-rgb-pro-m811w").unwrap();
+        let mut g = vec![0u8; GENERAL24]; g[3] = 0x25;
+        let mut expected = decode(model, &g, &defaults(model));
+        expected.stages[0][0] = 0;
+        expected.stages[4][1] = 42;
+        let (wire, matrix) = encode(model, &expected);
+        let mut actual = decode(model, &wire, &matrix);
+        assert_ne!(actual.stages, expected.stages);
+        assert!(verify_general(model, &expected, &actual).is_ok());
+        actual.stages[0][1] ^= 1;
+        assert!(verify_general(model, &expected, &actual).is_err());
+    }
+
+    #[test]
+    fn m811_whole_profile_applies_general_fields_even_if_equal_to_local() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let model = crate::models::current();
+        let live = decode(model, &vec![0u8; GENERAL24], &defaults(model));
+        let mut current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        let profile = crate::model::Profile::default();
+        current.profiles[0].polling_ms = 99;
+        current.profiles[0].stages[0] = [1, 77, 0, 77, 0];
+        let mut intent = crate::device::M811Intent { slots: vec![], baseline: profile.clone(), whole_profile: false, general: crate::device::M811GeneralIntent::default() };
+        let unchanged = crate::device::m811_merge(model, &current, &profile, &intent).unwrap();
+        assert_eq!(unchanged.profiles[0].polling_ms, 99);
+        assert_eq!(unchanged.profiles[0].stages[0], current.profiles[0].stages[0]);
+        intent.whole_profile = true;
+        let restored = crate::device::m811_merge(model, &current, &profile, &intent).unwrap();
+        assert_ne!(restored.profiles[0].polling_ms, 99);
+        assert_ne!(restored.profiles[0].stages[0], current.profiles[0].stages[0]);
+    }
 
     #[test]
     fn m811_legacy_functions_block_apply_and_codec_is_corrected() {

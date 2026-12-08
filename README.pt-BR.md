@@ -21,6 +21,15 @@
 
 ## Estado do M811RGB-PRO
 
+- A interface apresenta vistas superior e lateral para configurar os botões.
+  Ao aplicar no M811, somente as atribuições explicitamente editadas são
+  mescladas com uma leitura atual; a gravação da matriz é verificada. Esta
+  proteção da versão normal ainda precisa ser validada em hardware real.
+- O modo em segundo plano não reaplica automaticamente perfis do M811;
+  os perfis locais continuam disponíveis na interface.
+- O protocolo compacta os níveis de DPI ativos: alterações que podem perder
+  a identidade dos níveis são bloqueadas. No X11, a aplicação integral de
+  perfis também é bloqueada quando exige rolagem por dispositivo.
 - A leitura da matriz de botões foi testada via cabo (`258a:002e`) e receptor
   sem fio (`258a:002f`). A interface mantém os perfis locais e mostra diferenças
   em relação à última leitura do dispositivo.
@@ -112,7 +121,7 @@ lista, abra uma issue.
 ## Instalação
 
 1. Baixe `Dragonize-x86_64.AppImage` da
-   [última release](../../releases/latest).
+   [página de releases](../../releases).
 2. Torne executável e rode:
    ```sh
    chmod +x Dragonize-x86_64.AppImage

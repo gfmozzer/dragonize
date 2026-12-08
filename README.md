@@ -21,6 +21,15 @@
 
 ## M811RGB-PRO status
 
+- The interface provides top and side diagrams for button assignment. On the
+  M811, Apply merges only explicitly edited assignments into a fresh device
+  reading and verifies the matrix. This protection in the normal build still
+  needs validation on physical hardware.
+- Background mode does not automatically reapply M811 profiles; local profiles
+  remain available in the interface.
+- The protocol compacts active DPI stages, so edits that could lose stage
+  identity are blocked. On X11, applying a whole profile is also blocked when
+  it requires per-device scrolling.
 - Button matrix reading has been tested over USB (`258a:002e`) and the wireless
   receiver (`258a:002f`). The UI keeps local profiles and shows differences from
   the latest device reading.
@@ -111,7 +120,7 @@ listed at all, please open an issue.
 ## Install
 
 1. Download `Dragonize-x86_64.AppImage` from the
-   [latest release](../../releases/latest).
+   [releases page](../../releases).
 2. Make it executable and run it:
    ```sh
    chmod +x Dragonize-x86_64.AppImage

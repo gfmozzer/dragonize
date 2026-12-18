@@ -21,6 +21,11 @@
 
 ## M811RGB-PRO status
 
+- Battery status is shown when the receiver responds; cable charging states are
+  labeled unconfirmed. The protocol was queried on this receiver; the UI still
+  needs hardware validation. Invalid responses are shown as unavailable.
+- The **Screenshot** menu offers Print Screen and modifier combinations without
+  pressing the keyboard key. On-device writes and physical behavior need testing.
 - The interface provides top and side diagrams for button assignment. On the
   M811, Apply merges only explicitly edited assignments into a fresh device
   reading and verifies the matrix. This protection in the normal build still

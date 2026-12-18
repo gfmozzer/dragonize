@@ -569,6 +569,9 @@ pub struct State {
     /// First button row shown when the model has more buttons than rows.
     btn_top: usize,
     m811_focus: Option<usize>,
+    battery: Option<(PathBuf, crate::sino::M811Battery)>,
+    battery_rx: Option<std::sync::mpsc::Receiver<(PathBuf, crate::sino::M811Battery)>>,
+    battery_last: Instant,
     /// The connected mouse and what it held when last read/written.
     device: Option<(crate::device::Device, crate::device::DeviceConfig)>,
     /// Apply running in the background (write, reconnect, reopen).
@@ -650,6 +653,9 @@ impl State {
             btn_hover: None,
             btn_top: 0,
             m811_focus: None,
+            battery: None,
+            battery_rx: None,
+            battery_last: Instant::now() - std::time::Duration::from_secs(31),
             device: None,
             busy: None,
             kprof: None,
@@ -802,6 +808,41 @@ impl State {
             }
             self.observe_live_stage(p, (stage as usize).min(4));
         }
+    }
+
+    /// Query in a worker so a sleeping or disconnected receiver never freezes the UI.
+    fn poll_m811_battery(&mut self) {
+        use crate::sino::M811Battery;
+        let current = self.device.as_ref().filter(|(d, _)| d.found.model.key == "m811-rgb-pro-m811w")
+            .map(|(d, _)| (d.path.clone(), d.found.clone()));
+        if let Some(rx) = &self.battery_rx {
+            match rx.try_recv() {
+                Ok((path, state)) => {
+                    if current.as_ref().is_some_and(|(active, _)| *active == path) { self.battery = Some((path, state)); }
+                    self.battery_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.battery_rx = None; self.battery = None; }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let Some((path, found)) = current else { self.battery = None; return };
+        if self.battery.as_ref().is_some_and(|(old, _)| *old != path) {
+            self.battery = None;
+            self.battery_last = Instant::now() - std::time::Duration::from_secs(31);
+        }
+        if self.hotplug.is_none() || self.busy.is_some() || self.battery_rx.is_some() || self.battery_last.elapsed() < std::time::Duration::from_secs(30) { return; }
+        self.battery_last = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.battery_rx = Some(rx);
+        std::thread::spawn(move || {
+            let Some(_lock) = crate::device::exclusive() else {
+                let _ = tx.send((path, M811Battery::Unavailable));
+                return;
+            };
+            let state = crate::device::Device::open(&found).and_then(|d| crate::sino::read_m811_battery(&d))
+                .unwrap_or(M811Battery::Unavailable);
+            let _ = tx.send((path, state));
+        });
     }
 
     fn observe_live_stage(&mut self, profile: usize, value: usize) {
@@ -1299,6 +1340,7 @@ impl State {
         self.inp = inp;
         self.poll_hotplug();
         self.poll_device_live();
+        self.poll_m811_battery();
         cv.clear();
         let mut p = P { r, cv };
         if self.no_device() {
@@ -1471,6 +1513,18 @@ impl State {
             let st = TextStyle::new(size, Weight::Bold, RED).italic();
             let w = p.width(model.name, &st);
             p.text(733 - w, 96 - size as i32 - 4, model.name, &st);
+        }
+        if model.key == "m811-rgb-pro-m811w" {
+            use crate::sino::M811Battery;
+            let value = match self.battery.as_ref().map(|(_, state)| *state) {
+                Some(M811Battery::Percent(n)) => format!("{}: {n}%", s.g("M811_BATTERY", 1)),
+                Some(M811Battery::ChargingUnconfirmed) => s.g("M811_BATTERY", 3),
+                Some(M811Battery::ChargedUnconfirmed) => s.g("M811_BATTERY", 4),
+                Some(M811Battery::Disconnected) => s.g("M811_BATTERY", 5),
+                _ => s.g("M811_BATTERY", 2),
+            };
+            let style = TextStyle::new(11.0, Weight::Regular, WHITE).cjk(11.0);
+            p.label_fit(Rect::new(490, 120, 243, 16), &value, &style, 733);
         }
         // the product name switches between devices when several are plugged. Nothing said so,
         // so a label says it whenever there is more than one of them to go to (issue #2)
@@ -1685,6 +1739,15 @@ impl State {
             MenuItem::sub(fs(15), range("RATE", 2, Func::Rate)),
             MenuItem::leaf(s.g("SCROLL", 3), MenuAct::Set(Func::LightSwitch)),
         ];
+        if crate::models::current().key == "m811-rgb-pro-m811w" {
+            v.push(MenuItem::sub(s.g("M811_PRINT", 1), vec![
+                MenuItem::leaf(s.g("M811_PRINT", 2), MenuAct::Set(Func::Key("PrintScreen".into()))),
+                MenuItem::leaf(s.g("M811_PRINT", 3), MenuAct::Set(Func::Combo("SHIFT+PrintScreen".into()))),
+                MenuItem::leaf(s.g("M811_PRINT", 4), MenuAct::Set(Func::Combo("CTRL+PrintScreen".into()))),
+                MenuItem::leaf(s.g("M811_PRINT", 5), MenuAct::Set(Func::Combo("ALT+PrintScreen".into()))),
+                MenuItem::leaf(s.g("M811_PRINT", 6), MenuAct::Set(Func::Combo("CTRL+SHIFT+PrintScreen".into()))),
+            ]));
+        }
         if crate::models::current().is_wheel(b) {
             v.push(MenuItem::leaf(s.g("SCROLL", 1), MenuAct::Set(Func::ScrollUp)));
             v.push(MenuItem::leaf(s.g("SCROLL", 2), MenuAct::Set(Func::ScrollDown)));
@@ -4009,6 +4072,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn m811_print_screen_can_be_selected_without_pressing_the_key() {
+        let mut h = H::new("m811-print-menu");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.m811_focus = Some(13);
+        let menu = h.st.button_menu(&h.res.strs, 13);
+        let index = menu.iter().position(|item| item.label == h.res.strs.g("M811_PRINT", 1)).unwrap();
+        h.tap("Enter");
+        for _ in 0..index { h.tap("ArrowDown"); }
+        h.tap("ArrowRight");
+        h.tap("Enter");
+        assert_eq!(h.st.profiles[0].buttons[13], Func::Key("PrintScreen".into()));
+        assert_eq!(h.st.m811_pending[0], vec![13]);
+    }
+
+    #[test]
+    fn m811_print_screen_combo_can_be_picked_by_mouse() {
+        let mut h = H::new("m811-print-mouse");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.click(214, 408); // physical side button 6
+        let (x, y, index) = match h.st.layers.last() {
+            Some(Layer::Menu(m)) => (m.x, m.y, m.items.iter().position(|i| i.label == h.res.strs.g("M811_PRINT", 1)).unwrap()),
+            _ => panic!("button menu did not open"),
+        };
+        h.frame(h.at(x + 30, y + index as i32 * MENU_ITEM_H + 10));
+        let (sx, sy) = match h.st.layers.last() {
+            Some(Layer::Menu(m)) if m.open == Some(index) => sub_pos(m, index),
+            _ => panic!("screenshot submenu did not open"),
+        };
+        h.click(sx + 30, sy + MENU_ITEM_H + 10); // Shift + Print Screen
+        assert_eq!(h.st.profiles[0].buttons[13], Func::Combo("SHIFT+PrintScreen".into()));
+        assert_eq!(h.st.m811_pending[0], vec![13]);
     }
 
     #[test]

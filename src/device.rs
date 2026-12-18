@@ -98,6 +98,7 @@ pub fn key_usage(name: &str) -> Option<u8> {
         "Comma" => 0x36,
         "Period" => 0x37,
         "Slash" => 0x38,
+        "PrintScreen" => 0x46,
         "Insert" => 0x49,
         "Home" => 0x4a,
         "PageUp" => 0x4b,

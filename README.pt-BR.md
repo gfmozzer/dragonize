@@ -21,6 +21,12 @@
 
 ## Estado do M811RGB-PRO
 
+- A bateria aparece no cabeçalho quando o receptor responde; via cabo, o estado
+  de carga é indicado como não confirmado. O protocolo foi consultado neste
+  receptor; a interface ainda precisa de teste real. Respostas inválidas aparecem
+  como indisponíveis.
+- O menu **Captura de tela** oferece Print Screen e combinações sem precisar
+  pressionar a tecla do teclado. A gravação e o uso físico ainda precisam de teste.
 - A interface apresenta vistas superior e lateral para configurar os botões.
   Ao aplicar no M811, somente as atribuições explicitamente editadas são
   mescladas com uma leitura atual; a gravação da matriz é verificada. Esta

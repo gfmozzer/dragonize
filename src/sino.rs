@@ -107,6 +107,52 @@ fn read_block(d: &Device, c: u8, n: usize) -> std::io::Result<Option<Vec<u8>>> {
     Ok(if r[1] == c { Some(r[8..8 + n].to_vec()) } else { None })
 }
 
+/// Read-only M811 battery response. Protocol reference: Wyrm's SinoWealth wireless notes;
+/// receiver format was documented on firmware 2911, cable charging states are unconfirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum M811Battery {
+    Percent(u8), ChargingUnconfirmed, ChargedUnconfirmed, Disconnected, Unavailable,
+}
+
+fn m811_command_response(report: &[u8], command: u8) -> std::io::Result<&[u8]> {
+    if report.len() < 4 || report[0] != 5 || report[1] != command {
+        return Err(std::io::Error::other("invalid M811 battery response"));
+    }
+    Ok(report)
+}
+
+fn m811_decode_battery(report: &[u8], wireless: bool) -> std::io::Result<M811Battery> {
+    let report = m811_command_response(report, 0x90)?;
+    Ok(match (wireless, report[2], report[3]) {
+        (true, 0x11, level @ 0..=100) => M811Battery::Percent(level),
+        (false, 0x10, 1) => M811Battery::ChargingUnconfirmed,
+        (false, 0x10, 2) => M811Battery::ChargedUnconfirmed,
+        _ => M811Battery::Unavailable,
+    })
+}
+
+/// Sends only query requests (feature report 5), never a configuration write.
+pub fn read_m811_battery(d: &Device) -> std::io::Result<M811Battery> {
+    if d.found.model.key != "m811-rgb-pro-m811w" {
+        return Err(std::io::Error::other("not an M811 PRO"));
+    }
+    let pid = std::fs::read_to_string(d.found.usb.join("idProduct"))?;
+    let pid = u16::from_str_radix(pid.trim(), 16).map_err(|_| std::io::Error::other("invalid USB id"))?;
+    let wireless = m811_mode(pid)? == 1;
+    if wireless {
+        cmd(d, 0x80)?;
+        let reply = d.get_feature_sized(5, 8)?;
+        let reply = m811_command_response(&reply, 0x80)?;
+        match reply[2] {
+            0 => return Ok(M811Battery::Disconnected),
+            1 => {},
+            _ => return Err(std::io::Error::other("invalid M811 link state")),
+        }
+    }
+    cmd(d, 0x90)?;
+    m811_decode_battery(&d.get_feature_sized(5, 8)?, wireless)
+}
+
 fn m811_matrix_response(report: &[u8], command: u8) -> std::io::Result<Vec<u8>> {
     if report.len() < 8 + MATRIX || report[0] != 8 || report[1] != command
         || report[8..8 + MATRIX].iter().all(|&b| b == 0)
@@ -803,6 +849,30 @@ fn decode_std(b: [u8; 4]) -> Option<Func> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m811_battery_validates_connection_and_range() {
+        assert_eq!(m811_decode_battery(&[5, 0x90, 0x11, 78], true).unwrap(), M811Battery::Percent(78));
+        assert_eq!(m811_decode_battery(&[5, 0x90, 0x11, 0], true).unwrap(), M811Battery::Percent(0));
+        assert_eq!(m811_decode_battery(&[5, 0x90, 0x11, 101], true).unwrap(), M811Battery::Unavailable);
+        assert_eq!(m811_decode_battery(&[5, 0x90, 0x10, 1], false).unwrap(), M811Battery::ChargingUnconfirmed);
+        assert_eq!(m811_decode_battery(&[5, 0x90, 0x10, 2], false).unwrap(), M811Battery::ChargedUnconfirmed);
+        assert_eq!(m811_decode_battery(&[5, 0x90, 0x11, 50], false).unwrap(), M811Battery::Unavailable);
+        assert!(m811_decode_battery(&[5, 0x90, 0x11], true).is_err());
+        assert!(m811_decode_battery(&[5, 0x80, 0x11, 50], true).is_err());
+        assert!(m811_command_response(&[5, 0x80, 0, 0], 0x80).is_ok());
+    }
+
+    #[test]
+    fn m811_print_screen_and_modifier_codes_roundtrip() {
+        crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let f = Func::Key("PrintScreen".into());
+        assert_eq!(encode_func(&f), Some([0x21, 0, 0x46, 0]));
+        assert_eq!(decode_func([0x21, 0, 0x46, 0]), Some(f));
+        let f = Func::Combo("SHIFT+PrintScreen".into());
+        assert_eq!(encode_func(&f), Some([0x21, 2, 0x46, 0]));
+        assert_eq!(decode_func([0x21, 2, 0x46, 0]), Some(f));
+    }
 
     #[test]
     fn m811_explicit_edits_merge_into_fresh_image() {

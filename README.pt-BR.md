@@ -21,12 +21,18 @@
 
 ## Estado do M811RGB-PRO
 
+- **Versão de referência: 1.1.20**, congelada na tag `v1.1.20` para o uso
+  validado deste M811 PRO. A nova interface será desenvolvida separadamente em
+  `codex/desktop-ui-redesign` e só substituirá esta versão após validação e merge.
+  Consulte o [escopo da versão estável](docs/stable-1.1.20.md).
 - A bateria aparece no cabeçalho quando o receptor responde; via cabo, o estado
   de carga é indicado como não confirmado. O protocolo foi consultado neste
   receptor; a interface ainda precisa de teste real. Respostas inválidas aparecem
   como indisponíveis.
 - O menu **Captura de tela** oferece Print Screen e combinações sem precisar
-  pressionar a tecla do teclado. A gravação e o uso físico ainda precisam de teste.
+  pressionar a tecla do teclado. O preset **Win + Shift + S** foi gravado,
+  relido e confirmado pelo usuário abrindo o Spectacle; os demais presets
+  ainda dependem de validação física.
 - A interface apresenta vistas superior e lateral para configurar os botões.
   Ao aplicar no M811, somente as atribuições explicitamente editadas são
   mescladas com uma leitura atual; a gravação da matriz é verificada. Esta

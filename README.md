@@ -21,11 +21,17 @@
 
 ## M811RGB-PRO status
 
+- **Reference version: 1.1.20**, frozen at tag `v1.1.20` for the validated
+  behavior of this M811 PRO. The interface redesign belongs to
+  `codex/desktop-ui-redesign` and will replace this baseline only after validation
+  and merge. See the [stable baseline scope (Portuguese)](docs/stable-1.1.20.md).
 - Battery status is shown when the receiver responds; cable charging states are
   labeled unconfirmed. The protocol was queried on this receiver; the UI still
   needs hardware validation. Invalid responses are shown as unavailable.
 - The **Screenshot** menu offers Print Screen and modifier combinations without
-  pressing the keyboard key. On-device writes and physical behavior need testing.
+  pressing the keyboard key. The **Win + Shift + S** preset was written, read
+  back and confirmed by the user to open Spectacle; other presets still need
+  physical validation.
 - The interface provides top and side diagrams for button assignment. On the
   M811, Apply merges only explicitly edited assignments into a fresh device
   reading and verifies the matrix. The normal build was tested over the receiver

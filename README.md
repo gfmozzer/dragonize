@@ -15,8 +15,59 @@
 </p>
 
 > [!IMPORTANT]
+> This is a development copy of [Dragonize](https://github.com/vitormoreiradesenvolvedor/dragonize),
+> with work in progress for the Redragon M811RGB-PRO / M811W. Support is
+> experimental: back up your profiles before applying settings.
+
+## M811RGB-PRO status
+
+- **Reference version: 1.1.20**, frozen at tag `v1.1.20` for the validated
+  behavior of this M811 PRO. The interface redesign belongs to
+  `codex/desktop-ui-redesign` and will replace this baseline only after validation
+  and merge. See the [stable baseline scope (Portuguese)](docs/stable-1.1.20.md).
+- Battery status is shown when the receiver responds; cable charging states are
+  labeled unconfirmed. The protocol was queried on this receiver; the UI still
+  needs hardware validation. Invalid responses are shown as unavailable.
+- The **Screenshot** menu offers Print Screen and modifier combinations without
+  pressing the keyboard key. The **Win + Shift + S** preset was written, read
+  back and confirmed by the user to open Spectacle; other presets still need
+  physical validation.
+- The interface provides top and side diagrams for button assignment. On the
+  M811, Apply merges only explicitly edited assignments into a fresh device
+  reading and verifies the matrix. The normal build was tested over the receiver
+  with Volume Up and Mute, comparing the full matrix and general settings block.
+- Background mode does not automatically reapply M811 profiles; local profiles
+  remain available in the interface.
+- The protocol compacts active DPI stages, so edits that could lose stage
+  identity are blocked. On X11, applying a whole profile is also blocked when
+  it requires per-device scrolling.
+- Button matrix reading has been tested over USB (`258a:002e`) and the wireless
+  receiver (`258a:002f`). The UI keeps local profiles and shows differences from
+  the latest device reading.
+- In a wired test, individual keys, Copy, Paste, Forward and Back worked.
+  Other keys and combinations need further validation.
+- Volume Up and Mute were written and emitted HID reports, but had no effect
+  in the test environment. On the tested wired device, the HID descriptor
+  marks the media fields constant (`81 03`), so Linux ignores them during input
+  mapping; the receiver was confirmed to use the same flags. The experimental
+  **Keyboard audio** menu offers Volume Up, Volume Down and Mute through
+  keyboard-page usages without migrating existing profiles. Volume Up and Mute
+  were written, read back and confirmed working by the user over the receiver;
+  Volume Down and the wired path still need physical validation. The user
+  confirmed that keyboard Fn audio shortcuts currently work. See the
+  [diagnosis and limitations (Portuguese)](docs/m811-linux-audio.md).
+- The lighting screen displays the last reading and DPI colors; lighting
+  editing and macros for this model are not yet implemented.
+- Five profiles are stored locally; the mouse exposes one live configuration
+  per connection. Read-back verification does not prove physical behavior.
+
+An experimental Linux x86_64 image is available from [Releases](../../releases).
+It was built on Kubuntu 26.04 with glibc 2.43 and has not been tested on other
+distributions or older releases.
+
+> [!IMPORTANT]
 > **Dragonize is in its testing phase.** It is being tested right now on the
-> **Redragon M711 Cobra** and the **Redragon M801 Sniper**. Every other model was
+> **Redragon M711 Cobra**, **Redragon M801 Sniper** and **M811RGB-PRO**. Most other models were
 > added by studying Redragon's own Windows software and has **not** been tried on
 > real hardware yet. Your feedback is what makes each model work: please
 > [open an issue](../../issues/new/choose) telling us what worked and what did
@@ -48,7 +99,7 @@ Wine.
 * Macro editor with recording of keys, modifiers (Ctrl, Shift, Alt, Super) and
   delays
 * DPI levels and colors, polling rate, lighting effects
-* Five on board profiles, saved and loaded from files
+* Up to five profiles saved to files; on-device profile support varies by model
 * The profile button under the mouse switches profiles like on Windows: a small
   background mode notices the press and applies that profile
 * Pointer speed, acceleration and wheel speed per profile, applied to this mouse
@@ -85,7 +136,7 @@ listed at all, please open an issue.
 ## Install
 
 1. Download `Dragonize-x86_64.AppImage` from the
-   [latest release](../../releases/latest).
+   [releases page](../../releases).
 2. Make it executable and run it:
    ```sh
    chmod +x Dragonize-x86_64.AppImage

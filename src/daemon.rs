@@ -72,6 +72,7 @@ fn listen(found: Found, tx: mpsc::Sender<Event>) {
 
 /// Pointer settings of the active profile of a mouse that just appeared.
 fn connected(found: &Found) {
+    if found.model.key == "m811-rgb-pro-m811w" { return; }
     crate::models::set_current(found.model);
     let Some((_, profiles)) = saved_profiles(found) else { return };
     let active = if found.model.write_only() {
@@ -90,14 +91,15 @@ fn connected(found: &Found) {
 }
 
 fn profile_button(found: &Found, profile: u8) {
+    if found.model.key == "m811-rgb-pro-m811w" { return; }
     crate::models::set_current(found.model);
     let Some((dir, profiles)) = saved_profiles(found) else {
         log(&format!("{}: profile {} chosen, no saved profiles", found.model.name, profile + 1));
         return;
     };
-    if found.model.single_live_profile() {
+    if found.model.single_live_profile() && found.model.key != "m811-rgb-pro-m811w" {
         let mut macros = model::load_macros(&dir);
-        match device::apply_profiles(Some(&found.usb_name()), &profiles, &mut macros, profile, true, &|_| {}) {
+        match device::apply_profiles(Some(&found.usb_name()), &profiles, &mut macros, profile, true, &|_| {}, None) {
             Ok(_) => {
                 let _ = std::fs::write(device::applied_mark(), found.usb_name());
                 log(&format!("{}: profile {} written to the live block", found.model.name, profile + 1));

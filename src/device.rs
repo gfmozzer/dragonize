@@ -60,8 +60,9 @@ pub fn polling_decode(ms: u8) -> usize {
     }
 }
 
-/// HID keyboard usage for an egui key name (single keys; combos are not
-/// encodable on this firmware as far as verified).
+/// HID keyboard-page usage for a key name. The audio keys here are page 0x07,
+/// not the Consumer-page usages used by Func::Media. Fn is keyboard firmware
+/// behavior and is deliberately not represented as a host modifier.
 pub fn key_usage(name: &str) -> Option<u8> {
     let n = name;
     if n.len() == 1 {
@@ -98,6 +99,10 @@ pub fn key_usage(name: &str) -> Option<u8> {
         "Comma" => 0x36,
         "Period" => 0x37,
         "Slash" => 0x38,
+        "PrintScreen" => 0x46,
+        "VolumeMute" => 0x7f,
+        "VolumeUp" => 0x80,
+        "VolumeDown" => 0x81,
         "Insert" => 0x49,
         "Home" => 0x4a,
         "PageUp" => 0x4b,
@@ -127,6 +132,9 @@ pub fn usage_key(u: u8) -> String {
         0x27 => "0".into(),
         0x3a..=0x45 => format!("F{}", u - 0x3a + 1),
         0x68..=0x73 => format!("F{}", u - 0x68 + 13),
+        0x7f => "VolumeMute".into(),
+        0x80 => "VolumeUp".into(),
+        0x81 => "VolumeDown".into(),
         0xe0 => "LCtrl".into(),
         0xe1 => "LShift".into(),
         0xe2 => "LAlt".into(),
@@ -926,6 +934,16 @@ impl Device {
         if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(buf) }
     }
 
+    /// Read a feature report and retain the length actually returned by hidraw.
+    pub(crate) fn get_feature_sized(&self, id: u8, size: usize) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; size];
+        buf[0] = id;
+        let n = unsafe { libc::ioctl(self.f.as_raw_fd(), ioc(0x07, size) as _, buf.as_mut_ptr()) };
+        if n < 0 { return Err(std::io::Error::last_os_error()); }
+        buf.truncate(n as usize);
+        Ok(buf)
+    }
+
     /// An output report through write(2) (CompX mice, compx.rs).
     pub(crate) fn write_report(&self, data: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
@@ -1406,10 +1424,80 @@ pub fn applied_mark() -> PathBuf {
 /// block 1 carries a copy of the selected profile.
 pub fn live_image(model: &Model, new: &DeviceConfig) -> DeviceConfig {
     let mut new = new.clone();
-    if model.single_live_profile() && new.active != 0 {
+    if (model.single_live_profile() || model.key == "m811-rgb-pro-m811w") && new.active != 0 {
         new.profiles[0] = new.profiles[new.active as usize].clone();
     }
     new
+}
+
+/// Explicit edits for the selected M811 profile, independent of local saves.
+#[derive(Clone, Default)]
+pub struct M811GeneralIntent {
+    pub stage: bool,
+    pub dpi: [bool; 5],
+    pub enabled: [bool; 5],
+    pub polling: bool,
+    pub pointer: [bool; 4],
+}
+
+#[derive(Clone)]
+pub struct M811Intent {
+    pub slots: Vec<usize>,
+    pub baseline: Profile,
+    pub whole_profile: bool,
+    pub general: M811GeneralIntent,
+}
+
+pub fn m811_merge(model: &Model, current: &DeviceConfig, profile: &Profile, intent: &M811Intent) -> Result<DeviceConfig, String> {
+    let mut new = current.clone();
+    let target = new.profiles.get_mut(0).ok_or("M811: leitura incompleta")?;
+    for &i in &intent.slots {
+        let f = profile.buttons.get(i).ok_or_else(|| format!("M811: slot {} inválido", i + 1))?;
+        let code = match f {
+            Func::Raw(raw) if current.profiles[0].buttons.get(i) == Some(raw) => *raw,
+            Func::LegacyForward | Func::LegacyBack | Func::Raw(_) => return Err(format!("M811: função ambígua ou não suportada no slot {}", i + 1)),
+            _ => crate::sino::encode_func(f).ok_or_else(|| format!("M811: função não suportada no slot {}", i + 1))?,
+        };
+        *target.buttons.get_mut(i).ok_or_else(|| format!("M811: slot {} inválido", i + 1))? = code;
+    }
+    if !model.buttons.iter().zip(&target.buttons).any(|(_, b)| matches!(crate::sino::decode_func(*b), Some(Func::Click))) {
+        return Err("M811: ao menos um botão deve manter a função de clique".into());
+    }
+    let general = &intent.general;
+    if intent.whole_profile || general.stage { target.stage = profile.dpi_stage as u8; }
+    for i in 0..5 {
+        if intent.whole_profile || general.enabled[i] { target.stages[i][0] = profile.dpi_enabled[i] as u8; }
+        if intent.whole_profile || general.dpi[i] {
+            let v = model.dpi_encode(profile.dpi[i]);
+            target.stages[i][1..5].copy_from_slice(&[v as u8, (v >> 8) as u8, v as u8, (v >> 8) as u8]);
+        }
+    }
+    if intent.whole_profile || general.polling { target.polling_ms = polling_encode(profile.polling); }
+    if !target.stages.iter().any(|s| s[0] != 0) {
+        return Err("M811: ao menos um estágio de DPI deve permanecer habilitado".into());
+    }
+    if target.stage as usize >= target.stages.len() || target.stages[target.stage as usize][0] == 0 {
+        return Err("M811: o estágio de DPI ativo deve estar habilitado".into());
+    }
+    // BY24G encodes only enabled stages and loses their original indices and disabled values.
+    // Reject changes that require those identities instead of silently losing data.
+    if intent.whole_profile && target.stages.iter().any(|s| s[0] == 0) {
+        return Err("M811: não é possível aplicar um perfil com estágios DPI desabilitados sem perda de dados".into());
+    }
+    if !intent.whole_profile && (general.stage || general.dpi.iter().any(|changed| *changed))
+        && current.profiles[0].stages.iter().any(|stage| stage[0] == 0)
+    {
+        return Err("M811: não é possível identificar estágios DPI individuais após compactação".into());
+    }
+    for i in 0..5 {
+        if !intent.whole_profile && general.enabled[i] && target.stages[i][0] != current.profiles[0].stages[i][0] {
+            return Err("M811: alterar estágios DPI habilitados não é suportado com segurança".into());
+        }
+        if !intent.whole_profile && general.dpi[i] && (target.stages[i][0] == 0 || profile.dpi_enabled[..=i].iter().any(|enabled| !enabled)) {
+            return Err(format!("M811: não é possível identificar com segurança o estágio DPI {} após compactação", i + 1));
+        }
+    }
+    Ok(new)
 }
 
 /// The Apply path, also run by the background mode when the mouse's profile
@@ -1424,6 +1512,7 @@ pub fn apply_profiles(
     active: u8,
     skip_same: bool,
     phase: &dyn Fn(u8),
+    intent: Option<&M811Intent>,
 ) -> Result<(Device, DeviceConfig), String> {
     let reopen = || -> Result<(Device, DeviceConfig), String> {
         let mut last = String::from("mouse not connected");
@@ -1439,13 +1528,20 @@ pub fn apply_profiles(
     let _excl = exclusive();
     phase(0);
     let (d, current) = reopen()?;
-    phase(1);
-    let images = macros_to_device(macros, &current.macros);
-    let new = DeviceConfig {
-        active,
-        profiles: (0..5).map(|i| profile_to_device_with(&profiles[i], &current.profiles[i], macros)).collect(),
-        macros: images,
+    let m811 = d.found.model.key == "m811-rgb-pro-m811w";
+    let new = if m811 {
+        let selected = profiles.get(active as usize).ok_or("Perfil selecionado inválido")?;
+        let intent = intent.ok_or("M811: nenhuma alteração explícita foi fornecida")?;
+        m811_merge(d.found.model, &current, selected, intent)?
+    } else {
+        let images = macros_to_device(macros, &current.macros);
+        DeviceConfig {
+            active,
+            profiles: (0..5).map(|i| profile_to_device_with(&profiles[i], &current.profiles[i], macros)).collect(),
+            macros: images,
+        }
     };
+    phase(1);
     if skip_same && !d.found.model.write_only() && live_image(d.found.model, &new) == current {
         return Ok((d, current));
     }
@@ -1458,10 +1554,18 @@ pub fn apply_profiles(
     }
     // BYDUI mice answer every command: no re-enumeration needed
     if !found.model.is_bd() {
-        usb_reset(&found).map_err(|e| e.to_string())?;
+        usb_reset(&found).map_err(|e| {
+            if m811 { format!("Gravação não confirmada após falha de reconexão; estado do mouse desconhecido: {e}") } else { e.to_string() }
+        })?;
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
-    reopen()
+    let (reopened, back) = reopen().map_err(|e| {
+        if m811 { format!("Gravação não confirmada após reconexão; estado do mouse desconhecido: {e}") } else { e }
+    })?;
+    if m811 {
+        crate::sino::verify_m811_matrix(reopened.found.model, &new.profiles[0], &back.profiles[0]).map_err(|e| e.to_string())?;
+    }
+    Ok((reopened, back))
 }
 
 /// Writes only what differs from `current`, then commits and reads back.
@@ -1569,6 +1673,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyboard_audio_usages_are_distinct_from_consumer_and_fn() {
+        for (name, usage) in [("VolumeMute", 0x7f), ("VolumeUp", 0x80), ("VolumeDown", 0x81)] {
+            assert_eq!(key_usage(name), Some(usage));
+            assert_eq!(usage_key(usage), name);
+        }
+        assert_eq!(key_usage("Fn"), None);
+        assert_eq!(combo_mask("FN"), None);
+    }
+
+    #[test]
     fn dpi_registers_match_device_captures() {
         assert_eq!(dpi_encode(500), 0x0b);
         assert_eq!(dpi_encode(800), 0x12);
@@ -1582,6 +1696,23 @@ mod tests {
         for cpi in [500, 800, 1000, 1300, 2000, 3000, 6200, 8000, 11800, 12400] {
             assert_eq!(dpi_decode(dpi_encode(cpi)), cpi, "{cpi}");
         }
+    }
+
+    #[test]
+    fn m811_live_image_uses_selected_local_profile() {
+        let model = crate::models::by_key("m811-rgb-pro-m811w").unwrap();
+        let make_profile = |button| DeviceProfile {
+            stage: 0, stages: [[0; 5]; 5], polling_ms: 1,
+            buttons: vec![[button, 0, 0, 0]], led: [0; 7], image: Vec::new(),
+        };
+        let config = DeviceConfig {
+            active: 3,
+            profiles: (0..5).map(make_profile).collect(),
+            macros: vec![],
+        };
+        let image = live_image(model, &config);
+        assert_eq!(image.profiles[0].buttons[0][0], 3);
+        assert_eq!(config.profiles[0].buttons[0][0], 0);
     }
 
     #[test]

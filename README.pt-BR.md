@@ -15,8 +15,61 @@
 </p>
 
 > [!IMPORTANT]
+> Esta é uma cópia de desenvolvimento de [Dragonize](https://github.com/vitormoreiradesenvolvedor/dragonize),
+> com trabalho em andamento para o Redragon M811RGB-PRO / M811W. O suporte é
+> experimental: faça backup dos perfis antes de aplicar configurações.
+
+## Estado do M811RGB-PRO
+
+- **Versão de referência: 1.1.20**, congelada na tag `v1.1.20` para o uso
+  validado deste M811 PRO. A nova interface será desenvolvida separadamente em
+  `codex/desktop-ui-redesign` e só substituirá esta versão após validação e merge.
+  Consulte o [escopo da versão estável](docs/stable-1.1.20.md).
+- A bateria aparece no cabeçalho quando o receptor responde; via cabo, o estado
+  de carga é indicado como não confirmado. O protocolo foi consultado neste
+  receptor; a interface ainda precisa de teste real. Respostas inválidas aparecem
+  como indisponíveis.
+- O menu **Captura de tela** oferece Print Screen e combinações sem precisar
+  pressionar a tecla do teclado. O preset **Win + Shift + S** foi gravado,
+  relido e confirmado pelo usuário abrindo o Spectacle; os demais presets
+  ainda dependem de validação física.
+- A interface apresenta vistas superior e lateral para configurar os botões.
+  Ao aplicar no M811, somente as atribuições explicitamente editadas são
+  mescladas com uma leitura atual; a gravação da matriz é verificada. Esta
+  proteção foi validada pelo receptor para Volume + e Mudo, comparando a matriz
+  inteira e o bloco geral após a gravação.
+- O modo em segundo plano não reaplica automaticamente perfis do M811;
+  os perfis locais continuam disponíveis na interface.
+- O protocolo compacta os níveis de DPI ativos: alterações que podem perder
+  a identidade dos níveis são bloqueadas. No X11, a aplicação integral de
+  perfis também é bloqueada quando exige rolagem por dispositivo.
+- A leitura da matriz de botões foi testada via cabo (`258a:002e`) e receptor
+  sem fio (`258a:002f`). A interface mantém os perfis locais e mostra diferenças
+  em relação à última leitura do dispositivo.
+- Em um teste pelo cabo, atribuições de teclas simples, Copiar, Colar, Avançar
+  e Voltar funcionaram. Outras teclas e combinações dependem de validação.
+- As funções Volume + e Mudo foram gravadas e emitiram eventos HID, mas não
+  produziram efeito no ambiente de teste. No exemplar cabeado, o descritor HID
+  marca os campos multimídia como constantes (`81 03`), e o Linux os ignora ao
+  mapear entradas; a mesma marcação foi confirmada no receptor. O menu
+  **Áudio teclado (teste)** oferece Volume +, Volume − e Mudo
+  por usages de teclado, sem migrar perfis existentes. Volume + e Mudo foram
+  gravados, relidos e testados pelo usuário no receptor; Volume − e essa
+  alternativa pelo cabo ainda precisam de teste físico.
+  O usuário confirmou que os atalhos Fn do teclado funcionam atualmente.
+  Veja o [diagnóstico e os limites da alternativa](docs/m811-linux-audio.md).
+- A tela de iluminação apresenta dados da última leitura e cores de DPI;
+  edição de iluminação e macros para este modelo ainda não estão implementadas.
+- Há cinco perfis locais; o mouse apresenta uma configuração ativa por conexão.
+  A verificação por releitura não garante a execução física de uma função.
+
+Uma imagem experimental para Linux x86_64 está disponível nas [Releases](../../releases).
+Ela foi compilada no Kubuntu 26.04 com glibc 2.43 e não foi validada em outras
+distribuições ou versões mais antigas.
+
+> [!IMPORTANT]
 > **O Dragonize está em fase de testes.** Neste momento ele está sendo testado no
-> **Redragon M711 Cobra** e no **Redragon M801 Sniper**. Todos os outros modelos
+> **Redragon M711 Cobra**, **Redragon M801 Sniper** e **M811RGB-PRO**. A maioria dos outros modelos
 > foram adicionados estudando o próprio software de Windows da Redragon e **ainda
 > não** foram experimentados em hardware real. O seu feedback é o que faz cada
 > modelo funcionar: por favor [abra uma issue](../../issues/new/choose) contando o
@@ -49,7 +102,7 @@ um aplicativo nativo para Linux que conversa direto com o dispositivo via USB
 * Editor de macros com gravação de teclas, modificadores (Ctrl, Shift, Alt,
   Super) e atrasos
 * Níveis e cores de DPI, taxa de polling, efeitos de iluminação
-* Cinco perfis no próprio mouse, salvos e carregados de arquivos
+* Até cinco perfis salvos em arquivos; o suporte a perfis no dispositivo varia por modelo
 * O botão de perfil embaixo do mouse troca de perfil como no Windows: um pequeno
   modo em segundo plano percebe o toque e aplica aquele perfil
 * Velocidade do ponteiro, aceleração e velocidade da rolagem por perfil,
@@ -86,7 +139,7 @@ lista, abra uma issue.
 ## Instalação
 
 1. Baixe `Dragonize-x86_64.AppImage` da
-   [última release](../../releases/latest).
+   [página de releases](../../releases).
 2. Torne executável e rode:
    ```sh
    chmod +x Dragonize-x86_64.AppImage

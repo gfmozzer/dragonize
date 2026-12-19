@@ -167,6 +167,8 @@ enum ButtonComparison { Same, Different, Unavailable }
 /// Compare wire bytes, keeping unsupported functions and missing slots distinct from matches.
 fn m811_button_comparison(local: &Func, snapshot: Option<&[[u8; 4]]>, slot: usize) -> ButtonComparison {
     let Some(raw) = snapshot.and_then(|buttons| buttons.get(slot)) else { return ButtonComparison::Unavailable };
+    // Old labels are ambiguous rather than evidence of a difference.
+    if matches!(local, Func::LegacyForward | Func::LegacyBack) { return ButtonComparison::Unavailable; }
     if crate::device::encode_func(local).is_some_and(|bytes| bytes == *raw) {
         ButtonComparison::Same
     } else {
@@ -1694,7 +1696,13 @@ impl State {
             Func::Back => s.g("FUNCTION_STRING", 5),
             Func::LegacyForward => format!("{} !", s.g("FUNCTION_STRING", 4)),
             Func::LegacyBack => format!("{} !", s.g("FUNCTION_STRING", 5)),
-            Func::Key(k) => if k.is_empty() { "key".into() } else { k.clone() },
+            Func::Key(k) => {
+                if crate::models::current().key == "m811-rgb-pro-m811w" {
+                    let audio = match k.as_str() { "VolumeUp" => Some(1), "VolumeDown" => Some(2), "VolumeMute" => Some(3), _ => None };
+                    if let Some(i) = audio { return s.g("M811_AUDIO", i); }
+                }
+                if k.is_empty() { "key".into() } else { k.clone() }
+            },
             Func::Combo(k) => if k.is_empty() { s.g("FUNCTION_STRING", 7) } else { k.clone() },
             Func::Basic(i) => s.g("BASIC", *i as u32),
             Func::Advanced(i) => s.g("ADVANCED", *i as u32),
@@ -1740,12 +1748,21 @@ impl State {
             MenuItem::leaf(s.g("SCROLL", 3), MenuAct::Set(Func::LightSwitch)),
         ];
         if crate::models::current().key == "m811-rgb-pro-m811w" {
+            // Opt-in keyboard-page alternative for the constant Consumer fields
+            // in this mouse's descriptor. Keep Func::Media and saved profiles
+            // unchanged; firmware execution still needs physical validation.
+            v.push(MenuItem::sub(s.g("M811_AUDIO", 0), vec![
+                MenuItem::leaf(s.g("M811_AUDIO", 1), MenuAct::Set(Func::Key("VolumeUp".into()))),
+                MenuItem::leaf(s.g("M811_AUDIO", 2), MenuAct::Set(Func::Key("VolumeDown".into()))),
+                MenuItem::leaf(s.g("M811_AUDIO", 3), MenuAct::Set(Func::Key("VolumeMute".into()))),
+            ]));
             v.push(MenuItem::sub(s.g("M811_PRINT", 1), vec![
                 MenuItem::leaf(s.g("M811_PRINT", 2), MenuAct::Set(Func::Key("PrintScreen".into()))),
                 MenuItem::leaf(s.g("M811_PRINT", 3), MenuAct::Set(Func::Combo("SHIFT+PrintScreen".into()))),
                 MenuItem::leaf(s.g("M811_PRINT", 4), MenuAct::Set(Func::Combo("CTRL+PrintScreen".into()))),
                 MenuItem::leaf(s.g("M811_PRINT", 5), MenuAct::Set(Func::Combo("ALT+PrintScreen".into()))),
                 MenuItem::leaf(s.g("M811_PRINT", 6), MenuAct::Set(Func::Combo("CTRL+SHIFT+PrintScreen".into()))),
+                MenuItem::leaf(s.g("M811_PRINT", 7), MenuAct::Set(Func::Combo("WIN+SHIFT+S".into()))),
             ]));
         }
         if crate::models::current().is_wheel(b) {
@@ -1827,7 +1844,9 @@ impl State {
                 self.m811_control(p, r, Some(7 + *number as usize), &number.to_string(), &small);
             }
         }
-        p.text_in(Rect::new(102, 464, 190, 15), &s.g("M811_VIEWS", 5), &small);
+        let hint = self.m811_focus.map(|slot| s.g("M811_VIEWS", 7).replace("%d", &(slot + 1).to_string()))
+            .unwrap_or_else(|| s.g("M811_VIEWS", 5));
+        p.text_in(Rect::new(102, 464, 190, 15), &hint, &small);
     }
 
     fn m811_control(&mut self, p: &mut P, r: Rect, slot: Option<usize>, label: &str, style: &TextStyle) {
@@ -1851,6 +1870,8 @@ impl State {
             let keyboard = focused && self.top() == 0 && self.inp.keys.iter().any(|k| k.pressed && (k.name == "Enter" || k.name == "Space"));
             if self.pressed(0, r) || keyboard {
                 self.m811_focus = Some(i);
+                if i < self.btn_top { self.btn_top = i; }
+                else if i >= self.btn_top + ROWS { self.btn_top = i + 1 - ROWS; }
                 let items = self.button_menu(&p.r.strs, i);
                 let y = (r.y + r.h + 2).min(WIN_H - 4 - MENU_ITEM_H * items.len() as i32);
                 self.cmds.push(Cmd::Push(Layer::Menu(MenuState { owner: MenuOwner::Button(i), items, x: 334, y, open: None, armed: keyboard, keyboard: keyboard.then_some((0, None)) })));
@@ -1916,6 +1937,7 @@ impl State {
                 if comparison == ButtonComparison::Different {
                     p.cv.frame(r, 1, rgb(0xffa53b));
                 }
+                if self.m811_focus == Some(i) { p.cv.frame(r, 1, rgb(0xffffff)); }
                 if self.hover(0, r) {
                     let device_label = snapshot.as_deref().and_then(|b| b.get(i)).map(|raw| {
                         let function = crate::device::decode_func(*raw).unwrap_or(Func::Raw(*raw));
@@ -2721,20 +2743,31 @@ impl State {
         let combo = matches!(d, Dialog::Combo { .. });
         match d {
             Dialog::AssignKey { key, .. } | Dialog::Combo { key, .. } => {
-                let msg = if combo { s.s("SINGLEKEY", 4) } else { s.s("SINGLEKEY", 1) };
+                let manual = combo && crate::models::current().key == "m811-rgb-pro-m811w";
+                let msg = if manual { s.g("M811_COMBO", 1) } else if combo { s.s("SINGLEKEY", 4) } else { s.s("SINGLEKEY", 1) };
                 for (i, line) in p.wrap_words(&msg, &T_DLG, 380).iter().enumerate() {
                     p.text(204, 251 + 17 * i as i32, line, &T_DLG);
                 }
                 p.img("dlg_edit_red", 238, 310);
-                // any key press is captured (Escape too: it is a valid assignment)
+                // Single-key capture never triggers a global combination when modifiers are chosen here.
                 cancel = false;
                 for k in &keys {
-                    if !k.pressed || is_modifier(&k.name) {
-                        continue;
-                    }
-                    *key = if combo { combo_name(&self.inp, &k.name) } else { k.name.clone() };
+                    if !k.pressed || is_modifier(&k.name) { continue; }
+                    *key = if manual { combo_manual_key(key, &self.inp, &k.name) }
+                        else if combo { combo_name(&self.inp, &k.name) } else { k.name.clone() };
                 }
                 p.text_in(Rect::new(242, 314, 296, 22), key, &T_DLG);
+                if manual {
+                    let style = TextStyle::new(12.0, Weight::Regular, WHITE);
+                    for (i, name) in ["WIN", "CTRL", "SHIFT", "ALT"].iter().enumerate() {
+                        let rect = Rect::new(238 + i as i32 * 75, 347, 67, 24);
+                        let on = key.split('+').any(|part| part == *name);
+                        p.fill(rect, rgb(if on { 0xa3212d } else { 0x303030 }));
+                        p.cv.frame(rect, 1, rgb(if on { 0xf66b70 } else { 0x7d7d7d }));
+                        p.text_in(rect, name, &style);
+                        if active && self.clicked(layer, rect) { *key = combo_toggle_modifier(key, name); }
+                    }
+                }
             }
             Dialog::FireKey { fk, focus, times, delay, .. } => {
                 let names = [s.s("FireKey", 1), s.s("FireKey", 2), s.s("FireKey", 3)];
@@ -3049,9 +3082,11 @@ impl State {
                 }
             }
             Dialog::Combo { button, key } => {
-                self.cmds.push(Cmd::Pop);
-                if !key.is_empty() {
-                    self.cmds.push(Cmd::SetFunc(*button, Func::Combo(key.clone())));
+                if crate::models::current().key == "m811-rgb-pro-m811w" && crate::device::encode_func(&Func::Combo(key.clone())).is_none() {
+                    self.flash(Strings::load(self.lang).g("M811_COMBO", 2));
+                } else {
+                    self.cmds.push(Cmd::Pop);
+                    if !key.is_empty() { self.cmds.push(Cmd::SetFunc(*button, Func::Combo(key.clone()))); }
                 }
             }
             Dialog::FireKey { button, fk, .. } => {
@@ -3835,6 +3870,29 @@ fn is_modifier(n: &str) -> bool {
     matches!(n, "Shift" | "Ctrl" | "Alt" | "Win" | "Command")
 }
 
+fn combo_toggle_modifier(value: &str, modifier: &str) -> String {
+    let modifiers = ["WIN", "CTRL", "SHIFT", "ALT"];
+    let parts: Vec<&str> = value.split('+').filter(|part| !part.is_empty()).collect();
+    let last = parts.last().copied().filter(|part| !modifiers.contains(part)).unwrap_or("");
+    let mut out = String::new();
+    for name in modifiers {
+        let selected = parts.contains(&name) ^ (name == modifier);
+        if selected { out.push_str(name); out.push('+'); }
+    }
+    out.push_str(last);
+    out
+}
+
+fn combo_manual_key(current: &str, inp: &Input, key: &str) -> String {
+    if inp.logo || inp.ctrl || inp.shift || inp.alt { return combo_name(inp, key); }
+    let mut out = String::new();
+    for name in ["WIN", "CTRL", "SHIFT", "ALT"] {
+        if current.split('+').any(|part| part == name) { out.push_str(name); out.push('+'); }
+    }
+    out.push_str(key);
+    out
+}
+
 fn combo_name(inp: &Input, key: &str) -> String {
     let mut s = String::new();
     for (on, n) in [(inp.logo, "WIN"), (inp.ctrl, "CTRL"), (inp.shift, "SHIFT"), (inp.alt, "ALT")] {
@@ -4011,6 +4069,7 @@ mod tests {
         assert_eq!(m811_button_comparison(&Func::Raw([0; 4]), Some(&buttons), 1), ButtonComparison::Different);
         assert_eq!(m811_button_comparison(&Func::Basic(2), Some(&buttons), 2), ButtonComparison::Unavailable);
         assert_eq!(m811_button_comparison(&Func::Basic(2), None, 0), ButtonComparison::Unavailable);
+        assert_eq!(m811_button_comparison(&Func::LegacyForward, Some(&buttons), 0), ButtonComparison::Unavailable);
         for lang in Lang::ALL {
             let strings = Strings::load(lang);
             for key in 1..=4 { assert!(!strings.g("M811_COMPARE", key).is_empty()); }
@@ -4072,6 +4131,71 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn m811_keyboard_audio_menu_is_explicit_and_preserves_saved_profiles() {
+        let mut h = H::new("m811-keyboard-audio");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        let saved = h.st.saved.clone();
+        for (item, name) in [(0, "VolumeUp"), (1, "VolumeDown"), (2, "VolumeMute")] {
+            let before = h.st.profiles.clone();
+            h.st.m811_focus = Some(13);
+            let menu = h.st.button_menu(&h.res.strs, 13);
+            let index = menu.iter().position(|m| m.label == h.res.strs.g("M811_AUDIO", 0)).unwrap();
+            assert_eq!(menu[index].sub.len(), 3);
+            h.tap("Enter");
+            for _ in 0..index { h.tap("ArrowDown"); }
+            h.tap("ArrowRight");
+            for _ in 0..item { h.tap("ArrowDown"); }
+            h.tap("Enter");
+            let mut expected = before;
+            expected[0].buttons[13] = Func::Key(name.into());
+            assert_eq!(h.st.profiles, expected);
+            assert_eq!(h.st.saved, saved);
+            assert_eq!(h.st.m811_pending[0], vec![13]);
+            assert!(!h.st.func_label(&h.res.strs, &Func::Key(name.into())).is_empty());
+        }
+        // Selection alone neither saves to disk nor starts device I/O.
+        assert!(!h.dir.join("models/m811-rgb-pro-m811w/RSProfile1.pfd").exists());
+        assert!(h.st.busy.is_none());
+        for lang in Lang::ALL {
+            let strings = Strings::load(lang);
+            for key in 0..=3 { assert!(!strings.g("M811_AUDIO", key).is_empty()); }
+        }
+        h.st.set_model(crate::models::by_key(crate::models::M801).unwrap());
+        assert!(!h.st.button_menu(&h.res.strs, 0).iter().any(|m| m.label == h.res.strs.g("M811_AUDIO", 0)));
+    }
+
+    #[test]
+    fn m811_clickable_modifiers_construct_screenshot_shortcut() {
+        let mut h = H::new("m811-combo-clickable-mods");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.layers.push(Layer::Dialog(Dialog::Combo { button: 13, key: String::new() }));
+        h.click(260, 358); // WIN
+        h.click(410, 358); // SHIFT
+        h.tap("S"); // only S is pressed on the keyboard
+        match h.st.layers.last() {
+            Some(Layer::Dialog(Dialog::Combo { key, .. })) => assert_eq!(key, "WIN+SHIFT+S"),
+            _ => panic!("combo dialog unexpectedly closed"),
+        }
+        h.click(335, 398);
+        assert_eq!(h.st.profiles[0].buttons[13], Func::Combo("WIN+SHIFT+S".into()));
+        assert_eq!(crate::sino::encode_func(&h.st.profiles[0].buttons[13]), Some([0x21, 0x0a, 0x16, 0]));
+        assert_eq!(h.st.m811_pending[0], vec![13]);
+    }
+
+    #[test]
+    fn m811_side_selection_reveals_the_matching_row() {
+        let mut h = H::new("m811-side-row");
+        h.st.set_model(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
+        h.st.btn_top = 0;
+        h.click(214, 408);
+        assert_eq!(h.st.m811_focus, Some(13));
+        assert!(h.st.btn_top <= 13 && 13 < h.st.btn_top + ROWS);
+        let menu = h.st.button_menu(&h.res.strs, 13);
+        let screen = menu.iter().find(|i| i.label == h.res.strs.g("M811_PRINT", 1)).unwrap();
+        assert!(screen.sub.iter().any(|i| matches!(&i.act, Some(MenuAct::Set(Func::Combo(c))) if c == "WIN+SHIFT+S")));
     }
 
     #[test]

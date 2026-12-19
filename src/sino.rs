@@ -875,6 +875,44 @@ mod tests {
     }
 
     #[test]
+    fn m811_keyboard_audio_preserves_legacy_media_and_verifies_only_intended_edits() {
+        let model = crate::models::by_key("m811-rgb-pro-m811w").unwrap();
+        crate::models::set_current(model);
+        let live = decode(model, &vec![0u8; GENERAL24], &defaults(model));
+        let current = DeviceConfig { active: 0, profiles: vec![live; 5], macros: vec![] };
+        let original = current.clone();
+        let mut profile = crate::model::Profile::default();
+        let baseline = profile.clone();
+        for (slot, name, usage, media, mask) in [
+            (13, "VolumeUp", 0x80, 5, 0x40),
+            (15, "VolumeMute", 0x7f, 7, 0x10),
+            (12, "VolumeDown", 0x81, 6, 0x80),
+        ] {
+            let function = Func::Key(name.into());
+            let code = [0x21, 0, usage, 0];
+            assert_eq!(encode_func(&function), Some(code));
+            assert_eq!(decode_func(code), Some(function.clone()));
+            // No migration of the previous Consumer-page audio assignments.
+            assert_eq!(encode_func(&Func::Media(media)), Some([0x22, mask, 0, 0]));
+            assert_eq!(decode_func([0x22, mask, 0, 0]), Some(Func::Media(media)));
+            profile.buttons[slot] = function;
+        }
+        assert_eq!(encode_func(&Func::Combo("FN+F3".into())), None);
+        let intent = crate::device::M811Intent {
+            slots: vec![12, 13, 15], baseline, whole_profile: false, general: Default::default(),
+        };
+        let merged = crate::device::m811_merge(model, &current, &profile, &intent).unwrap();
+        let mut expected = original.clone();
+        for slot in [12, 13, 15] { expected.profiles[0].buttons[slot] = encode_func(&profile.buttons[slot]).unwrap(); }
+        assert_eq!(merged, expected); // all other profiles, settings and bytes preserved
+        assert_eq!(current, original);
+        assert!(verify_m811_matrix(model, &merged.profiles[0], &merged.profiles[0]).is_ok());
+        let mut wrong = merged.profiles[0].clone();
+        wrong.buttons[13] = encode_func(&Func::Media(5)).unwrap();
+        assert!(verify_m811_matrix(model, &merged.profiles[0], &wrong).is_err());
+    }
+
+    #[test]
     fn m811_explicit_edits_merge_into_fresh_image() {
         crate::models::set_current(crate::models::by_key("m811-rgb-pro-m811w").unwrap());
         let model = crate::models::current();

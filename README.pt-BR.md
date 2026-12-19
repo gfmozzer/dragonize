@@ -30,7 +30,8 @@
 - A interface apresenta vistas superior e lateral para configurar os botões.
   Ao aplicar no M811, somente as atribuições explicitamente editadas são
   mescladas com uma leitura atual; a gravação da matriz é verificada. Esta
-  proteção da versão normal ainda precisa ser validada em hardware real.
+  proteção foi validada pelo receptor para Volume + e Mudo, comparando a matriz
+  inteira e o bloco geral após a gravação.
 - O modo em segundo plano não reaplica automaticamente perfis do M811;
   os perfis locais continuam disponíveis na interface.
 - O protocolo compacta os níveis de DPI ativos: alterações que podem perder
@@ -44,8 +45,13 @@
 - As funções Volume + e Mudo foram gravadas e emitiram eventos HID, mas não
   produziram efeito no ambiente de teste. No exemplar cabeado, o descritor HID
   marca os campos multimídia como constantes (`81 03`), e o Linux os ignora ao
-  mapear entradas. A correção dessa incompatibilidade ainda não foi aplicada.
-  Atalhos de áudio do teclado também falharam, por causa ainda não determinada.
+  mapear entradas; a mesma marcação foi confirmada no receptor. O menu
+  **Áudio teclado (teste)** oferece Volume +, Volume − e Mudo
+  por usages de teclado, sem migrar perfis existentes. Volume + e Mudo foram
+  gravados, relidos e testados pelo usuário no receptor; Volume − e essa
+  alternativa pelo cabo ainda precisam de teste físico.
+  O usuário confirmou que os atalhos Fn do teclado funcionam atualmente.
+  Veja o [diagnóstico e os limites da alternativa](docs/m811-linux-audio.md).
 - A tela de iluminação apresenta dados da última leitura e cores de DPI;
   edição de iluminação e macros para este modelo ainda não estão implementadas.
 - Há cinco perfis locais; o mouse apresenta uma configuração ativa por conexão.

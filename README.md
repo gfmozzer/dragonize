@@ -28,8 +28,8 @@
   pressing the keyboard key. On-device writes and physical behavior need testing.
 - The interface provides top and side diagrams for button assignment. On the
   M811, Apply merges only explicitly edited assignments into a fresh device
-  reading and verifies the matrix. This protection in the normal build still
-  needs validation on physical hardware.
+  reading and verifies the matrix. The normal build was tested over the receiver
+  with Volume Up and Mute, comparing the full matrix and general settings block.
 - Background mode does not automatically reapply M811 profiles; local profiles
   remain available in the interface.
 - The protocol compacts active DPI stages, so edits that could lose stage
@@ -43,8 +43,13 @@
 - Volume Up and Mute were written and emitted HID reports, but had no effect
   in the test environment. On the tested wired device, the HID descriptor
   marks the media fields constant (`81 03`), so Linux ignores them during input
-  mapping. A fix for this incompatibility is not implemented yet. Keyboard
-  audio shortcuts also failed for a separate, undetermined reason.
+  mapping; the receiver was confirmed to use the same flags. The experimental
+  **Keyboard audio** menu offers Volume Up, Volume Down and Mute through
+  keyboard-page usages without migrating existing profiles. Volume Up and Mute
+  were written, read back and confirmed working by the user over the receiver;
+  Volume Down and the wired path still need physical validation. The user
+  confirmed that keyboard Fn audio shortcuts currently work. See the
+  [diagnosis and limitations (Portuguese)](docs/m811-linux-audio.md).
 - The lighting screen displays the last reading and DPI colors; lighting
   editing and macros for this model are not yet implemented.
 - Five profiles are stored locally; the mouse exposes one live configuration

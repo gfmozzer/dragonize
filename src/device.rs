@@ -60,8 +60,9 @@ pub fn polling_decode(ms: u8) -> usize {
     }
 }
 
-/// HID keyboard usage for an egui key name (single keys; combos are not
-/// encodable on this firmware as far as verified).
+/// HID keyboard-page usage for a key name. The audio keys here are page 0x07,
+/// not the Consumer-page usages used by Func::Media. Fn is keyboard firmware
+/// behavior and is deliberately not represented as a host modifier.
 pub fn key_usage(name: &str) -> Option<u8> {
     let n = name;
     if n.len() == 1 {
@@ -99,6 +100,9 @@ pub fn key_usage(name: &str) -> Option<u8> {
         "Period" => 0x37,
         "Slash" => 0x38,
         "PrintScreen" => 0x46,
+        "VolumeMute" => 0x7f,
+        "VolumeUp" => 0x80,
+        "VolumeDown" => 0x81,
         "Insert" => 0x49,
         "Home" => 0x4a,
         "PageUp" => 0x4b,
@@ -128,6 +132,9 @@ pub fn usage_key(u: u8) -> String {
         0x27 => "0".into(),
         0x3a..=0x45 => format!("F{}", u - 0x3a + 1),
         0x68..=0x73 => format!("F{}", u - 0x68 + 13),
+        0x7f => "VolumeMute".into(),
+        0x80 => "VolumeUp".into(),
+        0x81 => "VolumeDown".into(),
         0xe0 => "LCtrl".into(),
         0xe1 => "LShift".into(),
         0xe2 => "LAlt".into(),
@@ -1664,6 +1671,16 @@ pub fn write_config(d: &Device, new: &DeviceConfig, current: &DeviceConfig) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_audio_usages_are_distinct_from_consumer_and_fn() {
+        for (name, usage) in [("VolumeMute", 0x7f), ("VolumeUp", 0x80), ("VolumeDown", 0x81)] {
+            assert_eq!(key_usage(name), Some(usage));
+            assert_eq!(usage_key(usage), name);
+        }
+        assert_eq!(key_usage("Fn"), None);
+        assert_eq!(combo_mask("FN"), None);
+    }
 
     #[test]
     fn dpi_registers_match_device_captures() {
